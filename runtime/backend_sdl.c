@@ -235,6 +235,7 @@ static void key_down(const SDL_KeyboardEvent* e){
   { int a=hotkey_action(sdl_vk(k)); if(a>=0){   /* the shortcut keys (Esc menu > Controls > Shortcuts, [Shortcuts] in the .ini) */
     if(!once) return;
     switch(a){
+      case HK_MENU: break;
       case HK_FULLSCREEN: set_fullscreen(!g_fullscreen); break;
       case HK_SHOT: g_shot_req=1; break;
       case HK_RECORD: LOG("video recording is only available on Windows\n"); break;

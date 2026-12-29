@@ -8,9 +8,10 @@
 >   ([`launcher/prepare.py`](launcher/prepare.py), [`tools/nsp_extract`](tools/nsp_extract)). At 45% it analyzes
 >   the game, then reports generated chunks, compiled files and linking. For Windows hybrid laptops, the game
 >   requests the high-performance GPU; the runtime log's OpenGL line identifies the GPU actually used.
-> - **In-game menu on Esc** (Share + Options / View + Menu on a pad): picture quality (TV 1080p / handheld 720p,
->   internal resolution up to 400%), dynamic resolution, shadows, 60 FPS lock, V-Sync, language (Português do Brasil
->   included), fullscreen, quit ([`runtime/menu.cpp`](runtime/menu.cpp), Dear ImGui).
+> - **In-game Quick Settings menu on F1** (rebindable, or Share + Options / View + Menu on a pad; Esc closes):
+>   two-pane layout modelled on SuperstarsRecomp with 6 color themes, graphics presets, resolution up to 400%,
+>   widescreen, frame generation, live corner performance metrics card (FPS, 1% lows, frametime graph), audio mute,
+>   controller/keyboard/shortcut rebinding, online multiplayer setup, and folder shortcuts ([`runtime/menu.cpp`](runtime/menu.cpp), Dear ImGui).
 > - **Skip the 3 minute opening**: a 1 second cut of your own movie, through a LayeredFS-style romfs layer
 >   ([`launcher/trim_intro.py`](launcher/trim_intro.py), `runtime/svc_fs.c`).
 > - **PlayStation, Xbox and Switch Pro pads natively** through SDL3 (DualSense tested).
@@ -110,10 +111,10 @@ A confirms the selected Dice Block or balloon destination, X opens Look Around, 
 they connect (player 1 also has the keyboard); `multi_controller=0` makes every controller player 1.
 F3 saves a screenshot, F5 traces a frame, F6 records video, F7 captures a full-resolution PNG, and F8 changes play
 speed on OpenGL (the window title shows the speed target; starting a recording returns it to 1x).
-Esc opens the in-game menu; quitting is a button there. Every shortcut key can be changed in the Esc menu's Controls
-tab (Shortcuts), along with the mouse on the right stick (Windows); the Graphics tab has the aspect ratio (16:9, 16:10,
-21:9, 32:9 or the window's shape), texture filtering, the FPS limit (30, 60, 90, 120 or unlimited), an FPS counter and
-frame generation (off, up to 60 or 120; needs your own Lossless.dll, pauses in online play, the game itself stays at 60).
+F1 opens and closes the Quick Settings menu (Esc closes it; quitting is in the System tab). Every shortcut key (including `hotkey_menu=F1`) can be changed in the F1 menu's Controls
+tab (Shortcuts), along with the mouse on the right stick (Windows); the Video tab has graphics presets, aspect ratio (16:9, 16:10,
+21:9, 32:9 or the window's shape), texture filtering, FPS limit (30, 60, 90, 120 or unlimited), always-on-top (Windows), and
+frame generation (off, up to 60 or 120; needs your own Lossless.dll, pauses in online play, the game itself stays at 60); the Overlay tab configures the corner metrics panel (FPS, 1% lows, game speed, frametime graph) and the System tab switches among 6 menu themes.
 
 Optional OpenGL first-visit test: set `SWR_ASYNC_TEXTURE_CACHE=1` **for the game process** to let a worker
 write newly converted BC3 textures to disk. Unset it to restore synchronous writes. This does not change

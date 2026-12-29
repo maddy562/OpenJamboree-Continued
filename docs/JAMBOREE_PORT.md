@@ -5,7 +5,7 @@ The runtime source in `runtime/` is patched here; every change is in git (`git l
 
 ## 1. Status
 
-Last updated 2026-12-12. Keep this table current with every change (see `AGENTS.md`).
+Last updated 2026-12-28. Keep this table current with every change (see `AGENTS.md`).
 
 | Area | State |
 | --- | --- |
@@ -49,7 +49,7 @@ Last updated 2026-12-12. Keep this table current with every change (see `AGENTS.
 | Input | Windows picks the active Xbox, PlayStation or Switch Pro Controller through SDL3, with XInput fallback. A confirms Dice Block, X opens Look Around, and Y opens Board. `pad_buttons=1` forces Switch positions. Every controller button can be rebound in the Esc menu (`[Controller]` `pad_*=`, Windows and Linux; bug 39). F9 switches every player to one Joy-Con. Local multiplayer on Windows and Linux: one controller per player, in connection order (bugs 46 and 49; `multi_controller=0` for the old behaviour); in motion minigames every player holds one Joy-Con (bug 51) |
 | Button prompts | Windows OpenGL follows the active controller for the shared face-button glyphs and balloon destination icons (bugs 11 and 22) |
 | Minigame select background | worked around (bug 12): the board shows behind the list instead of black; the real cause is open |
-| Esc | no longer quits on a tap: hold it 1.5 s (the title bar says so). The Esc menu (English, bigger, redesigned on 2026-12-05) is driven like a console settings screen by keyboard, mouse or controller, and shows the mouse arrow in fullscreen too (bugs 36, 39). Since 2026-12-07 it also has everything upstream's F1 panel had: texture filtering, FPS limit 30/60/90/120/unlimited, FPS counter, frame generation off/up to 60/120 (bug 57), 25-400% resolution with the size it renders at, smooth audio slowdown, mouse on the right stick (Windows) and rebindable shortcut keys. F1 does nothing (the old Windows controls window and the Linux/macOS F1 help are gone) |
+| F1 Quick Settings menu | **F1** (rebindable via `[Shortcuts]` `hotkey_menu=`, or View+Menu / Share+Options on a pad) opens and closes a SuperstarsRecomp-inspired two-pane Quick Settings overlay (`runtime/menu.cpp`, Windows and Linux OpenGL). Esc cancels key capture or closes the menu when open (never quits on stray press). Includes 6 color themes (`Jamboree`, `Obsidian`, `Cobalt`, `Emerald`, `Amber`, `Crimson`), animated tab bar + page transitions, frosted description pane, graphics presets, mute audio, always-on-top (Windows), live corner performance metrics card with frametime graph (`[Overlay]`), toast notifications, folder shortcuts, and 2-step reset/quit confirmations. Visually verified in background mode on Windows RTX 3080 Ti across Video, Controls, Online, Overlay, and System tabs |
 | Keyboard keys and controller buttons | the Esc menu's Controls tab is a table: each Switch button, its keyboard keys and its controller button, drawn for the controller in use (Xbox, PlayStation 4/5, Switch). Select a row and press the new key or controller button. Saved as `key_*=` in `[Keyboard]` and `pad_*=` in `[Controller]`; Windows and Linux (Linux only compiled) |
 | Audio | audren mixer runs (DSP-ADPCM voices, BFSTM streams); a stalled output device no longer freezes the game (bug 20). Not checked by ear |
 | Background test evidence | Explicit milestone screenshots, bounded automatic captures, and cleanup for finished replays (bug 23) |
@@ -1416,6 +1416,7 @@ This is not a Mac gameplay or frame-rate measurement.
 
 ## 3. Features added
 
+- SuperstarsRecomp-style F1 Quick Settings overlay & performance metrics card, 2026-12-28: **F1** (rebindable as `[Shortcuts]` `hotkey_menu=F1`, or View+Menu / Share+Options on a controller) toggles the redesigned two-pane Quick Settings menu (`runtime/menu.cpp`, modelled on Buguinha0202/SuperstarsRecomp & SavageWindRecomp, MIT) on Windows and Linux OpenGL; **Esc** cancels capture or closes it when open. Tabs: **Video** (including one-click Graphics presets and Windows `always_on_top=`), **Audio** (with live `mute=`), **Controls** (button glyphs, single Joy-Con toggle, local multiplayer, mouse right-stick, and all 10 rebindable shortcuts), **Online**, **Overlay** (translucent corner metrics card: `overlay_metrics`, `overlay_fps`, `overlay_low`, `overlay_speed`, `overlay_graph`, `overlay_pos`), and **System** (6 live color themes `menu_theme=0..5`, folder shortcuts, diagnostics, 2-step Reset All & Quit). Also adds sliding bottom-right toast notifications.
 - GitHub issue link on errors, 2026-12-08 (bug 62): a crash or fatal error asks "Open a GitHub issue with this
   error?" and a failed setup prints the link; the report is prefilled from the log, scrubbed of the user name, home
   folder, nickname and key-like hex, and only the player's own Submit sends it.
@@ -1530,7 +1531,7 @@ This is not a Mac gameplay or frame-rate measurement.
 | `SWR_DRAW_SYNC=1` (with `SWR_NO_GLQ=1`) | `glFinish` after every draw, logs each draw and the slow ones |
 | `SWR_CMP_LOG=1` | logs shader worker jobs. `try binary` is a cache attempt. Completion labels distinguish binary loads from source compiles |
 | `SWR_IPC_LOG=1` | logs every IPC call and result except hid/audio/nvdrv |
-| `SWR_MENU_TEST=<tab>[:row]` | opens the Esc menu on that tab (`game`, `graphics`, `audio`, `controls`, `network`, `about`) with that row focused and, 60 frames later, saves what the window shows to `captures/menu_<tab>.ppm`; works in background mode, where nothing is on screen |
+| `SWR_MENU_TEST=<tab>[:row]` | opens the F1 Quick Settings menu on that tab (`video`, `audio`, `controls`, `online`, `overlay`, `system`; legacy aliases `game`, `graphics`, `network`, `about` still accepted) with that row focused and, 60 frames later, saves what the window shows to `captures/menu_<tab>.ppm`; works in background mode. `SWR_MENU_THEME=<0..5>` selects a theme for test captures |
 | `SWR_MENU_PAD=<kind>` | with `SWR_MENU_TEST`: draws the menu as if a controller of that kind were in use (1 Xbox, 2 PlayStation 4, 3 PlayStation 5, 4 Switch), since background runs ignore real pads |
 | `SWR_BACKGROUND=1` on Linux | the X11 backend shows no window: the game draws into an offscreen GLX pbuffer and the real keyboard and pads are ignored (`SWR_X11_NO_PBUFFER=1` draws into the unmapped window instead) |
 | `SWR_GL_UPLOAD_MS=N` | logs queued `glCompressedTexSubImage2D` calls that take at least N ms (from upstream, bug 32). Use with `SWR_SLOW_FRAME_MS` for board-entry stalls |

@@ -6,11 +6,12 @@
 #include "rt.h"
 #include "audio.h"
 #include <windows.h>
+#include <shellapi.h>
 #include <math.h>
 #include <mmsystem.h>  /* timeBeginPeriod (windows.h leaves it out with WIN32_LEAN_AND_MEAN) */
 
 static HWND g_hwnd; static HDC g_hdc; static HGLRC g_ctx, g_wctx[10]; static volatile int g_wnext;
-static volatile int g_ww=1280, g_wh=720; static u64 keys_held; static int g_fullscreen=0, g_want_fs=1;
+static volatile int g_ww=1280, g_wh=720; static u64 keys_held; static int g_fullscreen=0, g_want_fs=1, g_topmost=0;
 static WINDOWPLACEMENT g_wp={sizeof(WINDOWPLACEMENT)};
 
 static int g_seconds=0; static char g_shot[1024]; static u64 g_start; static volatile int g_shot_req;
@@ -38,6 +39,7 @@ static int g_ls_mode=0; static char g_ls_path[1024];
 
 void backend_ini(const char* k, const char* v){
   if(!strcmp(k,"fullscreen")) g_want_fs=atoi(v);
+  else if(!strcmp(k,"always_on_top")){ int on=atoi(v)!=0; g_topmost=on; if(g_hwnd && !g_background) PostMessageA(g_hwnd,WM_APP+22,(WPARAM)on,0); }
   else if(!strcmp(k,"lossless_scaling")) g_ls_mode=atoi(v);
   else if(!strcmp(k,"lossless_path")) strncpy(g_ls_path,v,1023);
   else if(!strcmp(k,"seconds")) g_seconds=atoi(v);
@@ -160,7 +162,7 @@ static int sdl_read(int i, XST* s){
   return 1; }
 
 /* in-game menu (menu.cpp) */
-extern int menu_is_open(void); extern void menu_key(int,int); extern void menu_char(unsigned); extern void menu_mouse_pos(int,int);
+extern int menu_is_open(void); extern int menu_is_capturing(void); extern void menu_toggle(void); extern void menu_key(int,int); extern void menu_char(unsigned); extern void menu_mouse_pos(int,int);
 extern void menu_mouse_button(int,int); extern void menu_wheel(float); extern void menu_pad(unsigned,int); extern void menu_draw_gl(void);
 #define UI_BLOCK (menu_is_open())
 
@@ -241,14 +243,21 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l){
   case WM_KEYDOWN:
     /* a held key auto repeats (bit 30), the one shot actions below only fire on the first press or holding F6
        would start and stop the recording every frame */
-    /* Esc opens and closes the in-game menu (menu.cpp); quitting is a button there. while the menu is open it gets
-       the keys and the game gets none */
+    /* F1 (or hotkey_menu) opens and closes the Quick Settings menu; Esc cancels capture or closes it when open.
+       while the menu is open it gets the keys and the game gets none */
     /* SetCursorPos on the spot sends WM_SETCURSOR now, so the arrow shows (or hides) without waiting for the mouse to move */
-    if(w==VK_ESCAPE){ if(!(l&(1<<30))){ menu_key(VK_ESCAPE,1); keys_held=0; mouse_capture(); POINT p; if(GetCursorPos(&p)) SetCursorPos(p.x,p.y); } return 0; }
+    { int mk=hotkey_vk(HK_MENU);
+      if(mk && (int)w==mk && !menu_is_capturing()){
+        if(!(l&(1<<30))){ menu_toggle(); keys_held=0; mouse_capture(); if(!g_background){ POINT p; if(GetCursorPos(&p)) SetCursorPos(p.x,p.y); } }
+        return 0; } }
+    if(w==VK_ESCAPE){
+      if(!(l&(1<<30)) && menu_is_open()){ menu_key(VK_ESCAPE,1); keys_held=0; mouse_capture(); if(!g_background){ POINT p; if(GetCursorPos(&p)) SetCursorPos(p.x,p.y); } }
+      return 0; }
     if(menu_is_open()){ menu_key((int)w,1); return 0; }
-    { int a=hotkey_action((int)w); if(a>=0){   /* the shortcut keys (Esc menu > Controls > Shortcuts); F1 does nothing */
+    { int a=hotkey_action((int)w); if(a>=0){   /* the shortcut keys (F1 menu > Controls > Shortcuts) */
       if(l&(1<<30)) return 0;
       switch(a){
+        case HK_MENU: menu_toggle(); keys_held=0; mouse_capture(); if(!g_background){ POINT p; if(GetCursorPos(&p)) SetCursorPos(p.x,p.y); } break;
         case HK_FULLSCREEN: set_fullscreen(!g_fullscreen); break;
         case HK_SHOT: g_shot_req=1; break;
         case HK_RECORD: g_rec_toggle=1; break;
@@ -273,6 +282,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l){
   /* the menu opened or closed (Esc, the pad, its Resume row, B): clip or free the mouse, and SetCursorPos on the spot
      sends WM_SETCURSOR now, so the arrow shows (or hides) without waiting for the mouse to move */
   case WM_APP+21: mouse_capture(); if(!g_background){ POINT p; if(GetCursorPos(&p)) SetCursorPos(p.x,p.y); } return 0;
+  case WM_APP+22: if(!g_background) SetWindowPos(h,w? HWND_TOPMOST : HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); return 0;
   case WM_KILLFOCUS: keys_held=0; ClipCursor(NULL); InterlockedExchange(&g_mouse_dx,0); InterlockedExchange(&g_mouse_dy,0); return 0;
   case WM_INPUT: {
     RAWINPUT raw; UINT size=sizeof raw;
@@ -317,7 +327,7 @@ static void win_thread(void* arg){ (void)arg;
   PIXELFORMATDESCRIPTOR pfd={sizeof pfd,1,PFD_DRAW_TO_WINDOW|PFD_SUPPORT_OPENGL|PFD_DOUBLEBUFFER,PFD_TYPE_RGBA,32};
   pfd.cDepthBits=24; pfd.cStencilBits=8; pfd.iLayerType=PFD_MAIN_PLANE;
   SetPixelFormat(g_hdc,ChoosePixelFormat(g_hdc,&pfd),&pfd);
-  if(!g_background){ if(g_want_fs) set_fullscreen(1); ls_launch(); mouse_capture(); }
+  if(!g_background){ if(g_want_fs) set_fullscreen(1); if(g_topmost) SetWindowPos(g_hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); ls_launch(); mouse_capture(); }
   SetEvent(g_ready);
   MSG msg; while(GetMessageA(&msg,NULL,0,0)>0){ TranslateMessage(&msg); DispatchMessageA(&msg); }
   g_quit=1;
@@ -385,6 +395,8 @@ void backend_gl_swap(void){ menu_draw_gl(); SwapBuffers(g_hdc); }
 /* for the in-game menu */
 void backend_request_fullscreen(int on){ PostMessageA(g_hwnd,WM_APP+20,(WPARAM)(on!=0),0); }
 int backend_is_fullscreen(void){ return g_fullscreen; }
+int backend_can_topmost(void){ return 1; }
+void backend_open_folder(const char* path){ if(path && *path && !g_background) ShellExecuteA(NULL,"open",path,NULL,NULL,SW_SHOWNORMAL); }
 void backend_request_quit(void){ LOG("window: quit from the menu\n"); g_quit=1; }
 
 /* each compile thread takes the next shared context */

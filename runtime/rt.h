@@ -354,8 +354,8 @@ int swr_speed(void);
 int swr_speed_available(void);
 int swr_speed_cycle(void);
 int swr_speed_normal(void);   /* back to 1x; 0 when nothing changed */
-/* shortcut keys (main.c, [Shortcuts] in the .ini, Esc menu > Controls): vk = Windows key code */
-enum { HK_SHOT, HK_FPS, HK_TRACE, HK_RECORD, HK_CAPTURE, HK_FF, HK_NORMAL, HK_JOYCON, HK_FULLSCREEN, HK_N };
+/* shortcut keys (main.c, [Shortcuts] in the .ini, F1 menu > Controls): vk = Windows key code */
+enum { HK_MENU, HK_SHOT, HK_FPS, HK_TRACE, HK_RECORD, HK_CAPTURE, HK_FF, HK_NORMAL, HK_JOYCON, HK_FULLSCREEN, HK_N };
 int hotkey_action(int vk);   /* HK_* or -1 */
 int hotkey_vk(int a); const char* hotkey_name(int vk); const char* hotkey_label(int a);
 int hotkey_set(int a, int vk); void hotkey_reset(void);

@@ -140,17 +140,18 @@ notice) that the recompiler and every recompiled game show when they start.
               [Keyboard] key_a= ... and [Controller] pad_a= ... of the .ini
               (pad_*= takes A B X Y LB RB LT RT Back Start Up Down Left Right
               LS RS, Xbox names; PlayStation A = Cross, B = Circle).
-    Esc menu: keyboard, mouse or controller. Up/down picks a row, left/right
-              changes it, A/Enter selects, LB/RB or Q/E change tabs, B/Esc
-              closes. On a controller View + Menu (Share + Options) opens it.
-    Shortcuts (change them in the Esc menu > Controls > Shortcuts, or
-    [Shortcuts] hotkey_*= in the .ini; F1 does nothing by default):
-    F3 screenshot   F4 FPS limit on / off   F5 diagnostic trace
+    F1 Quick Settings menu: keyboard, mouse or controller. Up/down picks a row,
+              left/right changes it, A/Enter selects, LB/RB or Q/E change tabs,
+              B, Esc or F1 closes. On a controller View + Menu (Share + Options)
+              opens and closes it.
+    Shortcuts (change them in the F1 menu > Controls > Shortcuts, or
+    [Shortcuts] hotkey_*= in the .ini):
+    F1 Quick Settings menu   F3 screenshot   F4 FPS limit on / off   F5 diagnostic trace
     F6 record .mp4 video (Windows)   F7 full-resolution PNG   F8 fast-forward (OpenGL)
     F9 every player: Pro Controller / one Joy-Con (motion minigames: right stick
        tilts, O shakes; saved as single_joycon= in the .ini)
     F10 back to normal speed (1x)
-    F11 or Alt+Enter fullscreen   Esc opens the in-game menu (Windows and Linux); quitting is a button there
+    F11 or Alt+Enter fullscreen   Esc closes the Quick Settings menu when open; quitting is in System > Quit game
 
   F8 cycles 1x, 2x and 4x. The title shows the target speed. Actual speed
   depends on the scene and hardware. Higher speeds raise the live audio pitch.
@@ -158,7 +159,12 @@ notice) that the recompiler and every recompiled game show when they start.
 
   Options (MyGame.ini, rewritten on every start with all the available keys):
     docked=1               TV mode (1080p) instead of handheld (720p)
-    volume=100             game volume, 0 .. 100 (also a slider in the Esc menu)
+    volume=100             game volume, 0 .. 100 (also in F1 menu > Audio)
+    mute=0                 1 = silence game audio without changing volume
+    always_on_top=0        1 = keep the game window above other windows (Windows)
+    menu_theme=0           F1 menu color theme (0 Jamboree, 1 Obsidian, 2 Cobalt, 3 Emerald, 4 Amber, 5 Crimson)
+    overlay_metrics=0      1 = show the corner performance metrics card (FPS, 1% lows, speed, frametime graph)
+    overlay_pos=0          metrics card corner: 0 Top left, 1 Top right, 2 Bottom left, 3 Bottom right
     online=0               1 = online play over ZeroTier, Hamachi, Radmin VPN, Tailscale or the home network
                            (Mario Party > Todo o mundo); takes effect on restart. No server: one PC hosts
     online_host=           auto = join the game that hosts on this network, or host if none does (the

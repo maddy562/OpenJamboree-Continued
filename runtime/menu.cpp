@@ -1,11 +1,10 @@
-/* OpenJamboree in-game menu: Esc (or View+Menu on a pad) opens it over the game.
+/* OpenJamboree-Continued in-game Quick Settings overlay: F1 (rebindable, or View+Menu / Minus+Plus on a pad)
+   opens and closes it over the game; Esc cancels capture or closes it when open.
+   Visual design, themes, two-pane option rows, gliding tab underline, sliding page transitions, toast notices,
+   and corner performance metrics panel are modelled on Buguinha0202/SuperstarsRecomp (MIT) and SavageWindRecomp (MIT).
    Dear ImGui (MIT, runtime/imgui) drawn with its OpenGL 3 backend on the GL thread, right before SwapBuffers
-   (backend_win32.c and backend_x11.c: backend_gl_swap). The window thread and the game thread only push input events into a small
-   locked queue; everything ImGui runs on the GL thread. Settings go through ini_set_apply (main.c), the same path as
-   editing the .ini, so the menu and the file always agree.
-   While the menu is open the game gets no keyboard, mouse or pad input (backend_win32.c: UI_BLOCK).
-   Navigation is the menu's own, not ImGui's: every setting is a row, up/down picks a row, left/right changes its value,
-   A/Enter activates it, LB/RB (Q/E) switch tabs and B/Esc closes, like a console settings screen. The mouse works too. */
+   (backend_win32.c and backend_x11.c: backend_gl_swap). Settings go through ini_set_apply (main.c) so the menu
+   and the .ini file always agree. While the menu is open the game gets no keyboard, mouse or pad input. */
 #include "imgui/imgui.h"
 #include "imgui/imgui_impl_opengl3.h"
 #include "imgui/imgui_internal.h"   /* ClearActiveID, ClosePopupToLevel */
@@ -20,12 +19,17 @@ enum { VK_BACK = 0x08, VK_TAB = 0x09, VK_RETURN = 0x0D, VK_SHIFT = 0x10, VK_CONT
        VK_RIGHT = 0x27, VK_DOWN = 0x28, VK_DELETE = 0x2E };
 #endif
 #include <GL/gl.h>
+#include <algorithm>
+#include <array>
 #include <chrono>
-#include <math.h>
+#include <cmath>
+#include <deque>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string>
 #include <string.h>
+#include <vector>
 #ifndef APIENTRY
 #define APIENTRY
 #endif
@@ -36,6 +40,8 @@ void ini_set_apply(const char* k, const char* v);
 void backend_window_size(int* w, int* h);
 void backend_request_fullscreen(int on);
 int backend_is_fullscreen(void);
+int backend_can_topmost(void);
+void backend_open_folder(const char* path);
 void backend_request_quit(void);
 int lan_menu_ifaces(char labels[][128], char ips[][20], int max);
 const char* lan_if_name(void);
@@ -68,14 +74,15 @@ int backend_pad_kind(void);
 void gpu_gl_res_info(float* vram_max, int* scene_w, int* scene_h);
 int hotkey_vk(int a); const char* hotkey_name(int vk); const char* hotkey_label(int a);
 int hotkey_set(int a, int vk); void hotkey_reset(void);
+int hid_get_single(void); void hid_set_single(int on);
 extern char g_exename[], g_exedir[];
 }
 
 /* ---------------------------------------------------------------- input queue (any thread -> GL thread) */
-enum { EV_KEY, EV_CHAR, EV_MOUSE_POS, EV_MOUSE_BTN, EV_WHEEL, EV_PAD, EV_BACK };
+enum { EV_KEY, EV_CHAR, EV_MOUSE_POS, EV_MOUSE_BTN, EV_WHEEL, EV_PAD };
 struct Ev { int type, a, b; float f; };
 static Ev g_q[256]; static int g_qn;
-static volatile LONG g_open; static volatile bool g_quit_ask;
+static volatile LONG g_open;
 #ifdef _WIN32
 static SRWLOCK g_ql = SRWLOCK_INIT;
 static void q_lock(void) { AcquireSRWLockExclusive(&g_ql); }
@@ -89,8 +96,8 @@ static void set_open(LONG v) { __atomic_store_n(&g_open, v, __ATOMIC_SEQ_CST); }
 #endif
 
 #define HOTKEY_ROW 1000   /* g_capture at or above this: the Shortcuts row (HK_* in rt.h) waiting for a key */
-#define HOTKEY_N 9
-static volatile int g_capture = -1;   /* Controls tab: the Switch button waiting for a new key or controller button */
+#define HOTKEY_N 10       /* HK_N in rt.h */
+static volatile int g_capture = -1;
 
 static void push(int type, int a, int b, float f) {
   q_lock();
@@ -111,11 +118,16 @@ static ImGuiKey vk_to_key(int vk) {
 }
 
 extern "C" int menu_is_open(void) { return g_open != 0; }
-extern "C" void menu_toggle(void) { set_open(!g_open); }
-/* window thread: keys while the menu is open (Esc closes it) */
+extern "C" int menu_is_capturing(void) { return g_open != 0 && g_capture >= 0; }
+extern "C" void menu_toggle(void) { if (g_open) g_capture = -1; set_open(!g_open); }
 extern "C" void menu_key(int vk, int down) {
-  /* Esc cancels a key change, then the quit question, then closes the menu */
-  if (vk == VK_ESCAPE) { if (down) { if (g_capture >= 0) g_capture = -1; else if (g_quit_ask) push(EV_BACK, 0, 0, 0); else menu_toggle(); } return; }
+  if (vk == VK_ESCAPE) {
+    if (down) {
+      if (g_capture >= 0) g_capture = -1;
+      else if (g_open) set_open(0);
+    }
+    return;
+  }
   push(EV_KEY, vk, down, 0);
 }
 extern "C" void menu_char(unsigned c) { push(EV_CHAR, (int)c, 0, 0); }
@@ -123,8 +135,8 @@ extern "C" void menu_mouse_pos(int x, int y) { push(EV_MOUSE_POS, x, y, 0); }
 extern "C" void menu_mouse_button(int b, int down) { push(EV_MOUSE_BTN, b, down, 0); }
 extern "C" void menu_wheel(float d) { push(EV_WHEEL, 0, 0, d); }
 
-/* game thread (video_poll): the first pad's XInput buttons, LT/RT as 0x10000/0x20000 and the left stick's directions
-   as 0x40000 up, 0x80000 down, 0x100000 left, 0x200000 right. View+Menu together toggles the menu */
+/* game thread (video_poll): first pad's XInput bits + LT/RT (0x10000/0x20000) + left stick (0x40000..).
+   View+Menu / Minus+Plus together toggles the menu. */
 extern "C" void menu_pad(unsigned buttons, int connected) {
   static unsigned prev; static int combo;
   if (!connected) { if (prev && g_open) push(EV_PAD, 0, (int)prev, 0); prev = 0; return; }
@@ -141,88 +153,325 @@ static float fv(const char* k, float def) { char d[16]; snprintf(d, sizeof d, "%
 static void seti(const char* k, int v) { char s[16]; snprintf(s, sizeof s, "%d", v); ini_set_apply(k, s); }
 static void setf(const char* k, float v) { char s[16]; snprintf(s, sizeof s, "%.2f", v); ini_set_apply(k, s); }
 
-/* ---------------------------------------------------------------- look */
-static const ImU32 C_PANEL = IM_COL32(18, 21, 34, 250), C_LINE = IM_COL32(255, 255, 255, 20), C_TEXT = IM_COL32(238, 240, 247, 255),
-  C_LABEL = IM_COL32(190, 195, 212, 255), C_MUTED = IM_COL32(124, 131, 156, 255), C_ACCENT = IM_COL32(255, 200, 56, 255),
-  C_ON_ACCENT = IM_COL32(28, 22, 6, 255), C_FOCUS = IM_COL32(255, 200, 56, 34), C_HOVER = IM_COL32(255, 255, 255, 12),
-  C_TRACK = IM_COL32(46, 52, 76, 255), C_KNOB = IM_COL32(236, 238, 245, 255), C_DANGER = IM_COL32(255, 104, 104, 255),
-  C_OK = IM_COL32(112, 222, 138, 255), C_WARN = IM_COL32(255, 186, 84, 255), C_PAD = IM_COL32(52, 58, 84, 255),
-  C_PAD_EDGE = IM_COL32(150, 158, 185, 255);
-static ImVec4 col4(ImU32 c) { return ImGui::ColorConvertU32ToFloat4(c); }
+/* ---------------------------------------------------------------- themes & look (SuperstarsRecomp palette) */
+struct Theme {
+  const char* name;
+  ImU32 accent;    /* focus borders, active indicators, gliding tab underline */
+  ImU32 accent2;   /* secondary highlight, metrics labels */
+  ImU32 text, text_dim, text_off;
+  ImU32 panel;     /* main menu glass surface */
+  ImU32 card;      /* description pane, toasts, metrics card */
+  ImU32 good, warn, bad;
+  bool rim_glow;   /* cosmic gold rim light (Jamboree / Superstars theme) */
+};
+
+static const Theme kThemes[] = {
+  {"Jamboree",
+   IM_COL32(255, 212, 71, 255),  IM_COL32(92, 225, 255, 255),
+   IM_COL32(246, 249, 255, 255), IM_COL32(182, 198, 228, 255), IM_COL32(114, 132, 168, 255),
+   IM_COL32(10, 18, 44, 242),    IM_COL32(15, 27, 62, 248),
+   IM_COL32(74, 236, 146, 255),  IM_COL32(255, 212, 71, 255),  IM_COL32(255, 107, 129, 255), true},
+  {"Obsidian",
+   IM_COL32(244, 91, 147, 255),  IM_COL32(122, 200, 255, 255),
+   IM_COL32(244, 246, 250, 255), IM_COL32(174, 180, 194, 255), IM_COL32(106, 112, 128, 255),
+   IM_COL32(18, 20, 26, 244),    IM_COL32(25, 28, 36, 252),
+   IM_COL32(74, 222, 128, 255),  IM_COL32(250, 204, 21, 255),  IM_COL32(248, 113, 113, 255), false},
+  {"Cobalt",
+   IM_COL32(79, 158, 255, 255),  IM_COL32(130, 217, 255, 255),
+   IM_COL32(244, 247, 252, 255), IM_COL32(172, 184, 204, 255), IM_COL32(104, 116, 138, 255),
+   IM_COL32(15, 20, 29, 244),    IM_COL32(22, 29, 42, 252),
+   IM_COL32(74, 222, 128, 255),  IM_COL32(250, 204, 21, 255),  IM_COL32(248, 113, 113, 255), false},
+  {"Emerald",
+   IM_COL32(52, 211, 153, 255),  IM_COL32(124, 236, 196, 255),
+   IM_COL32(243, 248, 246, 255), IM_COL32(170, 188, 180, 255), IM_COL32(102, 120, 112, 255),
+   IM_COL32(16, 22, 20, 244),    IM_COL32(22, 32, 28, 252),
+   IM_COL32(74, 222, 128, 255),  IM_COL32(250, 204, 21, 255),  IM_COL32(248, 113, 113, 255), false},
+  {"Amber",
+   IM_COL32(245, 158, 11, 255),  IM_COL32(252, 211, 77, 255),
+   IM_COL32(248, 246, 242, 255), IM_COL32(188, 180, 168, 255), IM_COL32(120, 114, 104, 255),
+   IM_COL32(21, 19, 17, 244),    IM_COL32(30, 27, 23, 252),
+   IM_COL32(74, 222, 128, 255),  IM_COL32(250, 204, 21, 255),  IM_COL32(248, 113, 113, 255), false},
+  {"Crimson",
+   IM_COL32(239, 68, 68, 255),   IM_COL32(252, 165, 165, 255),
+   IM_COL32(246, 246, 248, 255), IM_COL32(180, 180, 188, 255), IM_COL32(112, 112, 120, 255),
+   IM_COL32(18, 18, 21, 244),    IM_COL32(26, 26, 32, 252),
+   IM_COL32(74, 222, 128, 255),  IM_COL32(250, 204, 21, 255),  IM_COL32(248, 113, 113, 255), false},
+};
+static const int kThemeCount = (int)(sizeof kThemes / sizeof kThemes[0]);
+static int g_theme_idx = 0;
+
+static const Theme& th(void) { return kThemes[std::clamp(g_theme_idx, 0, kThemeCount - 1)]; }
+
+static ImVec4 col4(ImU32 c, float a = -1.0f) {
+  ImVec4 v = ImGui::ColorConvertU32ToFloat4(c);
+  if (a >= 0.0f) v.w = a;
+  return v;
+}
+static ImU32 fade(ImU32 c, float a = 1.0f) {
+  float mul = std::clamp(a, 0.0f, 1.0f) * ImGui::GetStyle().Alpha;
+  ImU32 alpha = (ImU32)(((c >> 24) & 0xFFu) * mul + 0.5f);
+  if (alpha > 255u) alpha = 255u;
+  return (c & 0x00FFFFFFu) | (alpha << 24);
+}
+static ImU32 mix(ImU32 a, ImU32 b, float t) {
+  t = std::clamp(t, 0.0f, 1.0f);
+  ImVec4 A = ImGui::ColorConvertU32ToFloat4(a), B = ImGui::ColorConvertU32ToFloat4(b);
+  return ImGui::ColorConvertFloat4ToU32(ImVec4(
+      A.x + (B.x - A.x) * t, A.y + (B.y - A.y) * t, A.z + (B.z - A.z) * t, A.w + (B.w - A.w) * t));
+}
+static float smoothstep(float t) { t = std::clamp(t, 0.0f, 1.0f); return t * t * (3.0f - 2.0f * t); }
+static float approach(float cur, float target, float rate) {
+  float dt = std::min(ImGui::GetIO().DeltaTime, 0.1f);
+  float next = cur + (target - cur) * (1.0f - expf(-rate * dt));
+  return fabsf(target - next) < 0.002f ? target : next;
+}
+static float eased(ImGuiID id, float target, float rate) {
+  float* v = ImGui::GetStateStorage()->GetFloatRef(id, target);
+  *v = approach(*v, target, rate);
+  return *v;
+}
 
 static bool g_ready;
-static float g_scale = 1;
+static float g_k = 1.0f;    /* height / 1080 scale factor (1.0 at 1080p) */
+static float g_fs_body = 24.0f, g_fs_title = 34.0f;
 static ImFont *g_font, *g_bold, *g_title;
 
 static bool file_exists(const char* p) { FILE* f = fopen(p, "rb"); if (f) fclose(f); return f != NULL; }
+
+static void apply_style(float height) {
+  static float made_k = -1.0f;
+  static int made_theme = -1;
+  float k = std::clamp(height / 1080.0f, 0.55f, 2.5f);
+  if (fabsf(made_k - k) < 0.005f && made_theme == g_theme_idx) return;
+  made_k = k; made_theme = g_theme_idx; g_k = k;
+  g_fs_body = std::clamp(23.0f * k, 14.0f, 52.0f);
+  g_fs_title = std::clamp(34.0f * k, 20.0f, 76.0f);
+  const Theme& t = th();
+  ImGui::StyleColorsDark();
+  ImGuiStyle& st = ImGui::GetStyle();
+  st.WindowRounding = 16; st.ChildRounding = 12; st.PopupRounding = 12; st.FrameRounding = 10; st.GrabRounding = 8;
+  st.WindowPadding = ImVec2(32, 26); st.FramePadding = ImVec2(14, 8); st.ItemSpacing = ImVec2(14, 8);
+  st.WindowBorderSize = 1; st.PopupBorderSize = 1; st.ChildBorderSize = 0;
+  st.ScrollbarSize = 8; st.ScrollbarRounding = 8;
+  ImVec4* c = st.Colors;
+  c[ImGuiCol_WindowBg] = col4(t.panel);
+  c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
+  c[ImGuiCol_PopupBg] = col4(t.card, 0.98f);
+  c[ImGuiCol_Border] = ImVec4(1, 1, 1, 0.09f);
+  c[ImGuiCol_Text] = col4(t.text);
+  c[ImGuiCol_TextDisabled] = col4(t.text_off);
+  c[ImGuiCol_FrameBg] = col4(mix(t.panel, t.text, 0.06f), 1.0f);
+  c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_FrameBgActive] = col4(mix(t.panel, t.text, 0.11f), 1.0f);
+  c[ImGuiCol_TextSelectedBg] = col4(t.accent, 0.35f);
+  c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+  c[ImGuiCol_ScrollbarGrab] = ImVec4(1, 1, 1, 0.14f);
+  c[ImGuiCol_ScrollbarGrabHovered] = c[ImGuiCol_ScrollbarGrabActive] = ImVec4(1, 1, 1, 0.26f);
+  c[ImGuiCol_Button] = col4(mix(t.panel, t.text, 0.07f), 1.0f);
+  c[ImGuiCol_ButtonHovered] = col4(mix(t.panel, t.text, 0.13f), 1.0f);
+  c[ImGuiCol_ButtonActive] = col4(t.accent, 1.0f);
+  st.ScaleAllSizes(k);
+}
 
 static void setup(int h) {
   IMGUI_CHECKVERSION(); ImGui::CreateContext();
   ImGuiIO& io = ImGui::GetIO();
   io.IniFilename = NULL; io.LogFilename = NULL;
-  g_scale = h >= 2000 ? 2.0f : h >= 1400 ? 1.5f : h >= 1000 ? 1.25f : 1.0f;
-  /* Segoe UI (and its semibold) from Windows, else a common Linux sans font, else the built-in font */
   char font[512] = "", bold[512] = "";
 #ifdef _WIN32
   char dir[MAX_PATH]; GetWindowsDirectoryA(dir, MAX_PATH);
-  snprintf(font, sizeof font, "%s\\Fonts\\segoeui.ttf", dir); snprintf(bold, sizeof bold, "%s\\Fonts\\seguisb.ttf", dir);
+  snprintf(font, sizeof font, "%s\\Fonts\\segoeui.ttf", dir);
+  snprintf(bold, sizeof bold, "%s\\Fonts\\seguisb.ttf", dir);
 #else
   static const char* const fonts[][2] = {
+    {"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"},
+    {"/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Bold.ttf"},
     {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"},
     {"/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"},
     {"/usr/share/fonts/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"},
-    {"/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf"},
-    {"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"},
-    {"/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Bold.ttf"},
-    {"/usr/share/fonts/google-noto/NotoSans-Regular.ttf", "/usr/share/fonts/google-noto/NotoSans-Bold.ttf"},
-    {"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"},
-    {"/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf", "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf"},
-    {"/usr/share/fonts/TTF/LiberationSans-Regular.ttf", "/usr/share/fonts/TTF/LiberationSans-Bold.ttf"}};
+    {"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"}};
   for (auto& f : fonts) if (file_exists(f[0])) { snprintf(font, sizeof font, "%s", f[0]); snprintf(bold, sizeof bold, "%s", f[1]); break; }
 #endif
   if (!file_exists(font)) *font = 0;
   if (!*font || !file_exists(bold)) snprintf(bold, sizeof bold, "%s", font);
+  /* Bake once at high pixel size; ImGui 1.93 dynamically scales fonts cleanly via PushFont(f, size). */
   if (*font) {
-    g_font = io.Fonts->AddFontFromFileTTF(font, 20.0f * g_scale);
-    g_bold = io.Fonts->AddFontFromFileTTF(bold, 20.0f * g_scale);
-    g_title = io.Fonts->AddFontFromFileTTF(bold, 30.0f * g_scale);
+    g_font = io.Fonts->AddFontFromFileTTF(font, 32.0f);
+    g_bold = io.Fonts->AddFontFromFileTTF(bold, 32.0f);
+    g_title = io.Fonts->AddFontFromFileTTF(bold, 48.0f);
   } else {
-    ImFontConfig c; c.SizePixels = 13.0f * g_scale; g_font = g_bold = io.Fonts->AddFontDefault(&c);
-    ImFontConfig t; t.SizePixels = 20.0f * g_scale; g_title = io.Fonts->AddFontDefault(&t);
+    g_font = g_bold = g_title = io.Fonts->AddFontDefault();
   }
-  ImGui::StyleColorsDark();
-  ImGuiStyle& st = ImGui::GetStyle();
-  st.WindowRounding = 18; st.ChildRounding = 0; st.PopupRounding = 14; st.FrameRounding = 8; st.GrabRounding = 8;
-  st.WindowPadding = ImVec2(30, 24); st.ItemSpacing = ImVec2(10, 4); st.FramePadding = ImVec2(12, 7);
-  st.WindowBorderSize = 1; st.PopupBorderSize = 1; st.ScrollbarSize = 10; st.ScrollbarRounding = 8;
-  ImVec4* c = st.Colors;
-  c[ImGuiCol_WindowBg] = c[ImGuiCol_PopupBg] = col4(C_PANEL); c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-  c[ImGuiCol_Border] = col4(C_LINE); c[ImGuiCol_Text] = col4(C_TEXT); c[ImGuiCol_TextDisabled] = col4(C_MUTED);
-  c[ImGuiCol_FrameBg] = ImVec4(0.06f, 0.07f, 0.12f, 1); c[ImGuiCol_FrameBgHovered] = c[ImGuiCol_FrameBgActive] = ImVec4(0.09f, 0.10f, 0.16f, 1);
-  c[ImGuiCol_TextSelectedBg] = ImVec4(1.0f, 0.78f, 0.22f, 0.35f);
-  c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0); c[ImGuiCol_ScrollbarGrab] = ImVec4(1, 1, 1, 0.12f);
-  c[ImGuiCol_ScrollbarGrabHovered] = c[ImGuiCol_ScrollbarGrabActive] = ImVec4(1, 1, 1, 0.22f);
-  c[ImGuiCol_Button] = col4(C_TRACK); c[ImGuiCol_ButtonHovered] = ImVec4(0.25f, 0.28f, 0.40f, 1); c[ImGuiCol_ButtonActive] = col4(C_ACCENT);
-  c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.45f);
-  st.ScaleAllSizes(g_scale);
+  g_theme_idx = std::clamp(iv("menu_theme", 0), 0, kThemeCount - 1);
+  apply_style((float)h);
   ImGui_ImplOpenGL3_Init("#version 430");
   g_ready = true;
 }
 
-/* the [Controller] line (main.c INI_PADS) of each Controls row (INI_KEYS order), -1 for the stick directions, which a
-   controller's sticks always drive */
-static int pad_line(int row) { return row < 14 ? row : row == 22 ? 14 : row == 23 ? 15 : -1; }
+/* ---------------------------------------------------------------- toast notifications (bottom-right) */
+struct Notice { std::string text; double at; };
+static std::deque<Notice> g_notices;
+static double g_clock_s = 0.0;
+static constexpr double kNoticeSec = 3.2;
+
+static void notify(const char* text) {
+  if (!text || !*text) return;
+  for (auto& n : g_notices) if (n.text == text) { n.at = g_clock_s; return; }
+  g_notices.push_back({text, g_clock_s});
+  while (g_notices.size() > 3) g_notices.pop_front();
+}
+
+static bool notices_active(void) {
+  while (!g_notices.empty() && g_clock_s - g_notices.front().at > kNoticeSec) g_notices.pop_front();
+  return !g_notices.empty();
+}
+
+static void draw_notices(void) {
+  if (!notices_active()) return;
+  const float k = g_k, fs = g_fs_body * 0.88f, pad = 16.0f * k;
+  const ImVec2 ds = ImGui::GetIO().DisplaySize;
+  ImDrawList* dl = ImGui::GetForegroundDrawList();
+  float y = ds.y - 28.0f * k;
+  for (auto it = g_notices.rbegin(); it != g_notices.rend(); ++it) {
+    float age = (float)(g_clock_s - it->at);
+    float in = smoothstep(age / 0.22f);
+    float out = age > (float)(kNoticeSec - 0.5) ? 1.0f - smoothstep((age - (float)(kNoticeSec - 0.5)) / 0.5f) : 1.0f;
+    float a = std::min(in, out);
+    ImVec2 ts = g_font->CalcTextSizeA(fs, 600.0f * k, 600.0f * k, it->text.c_str());
+    float w = ts.x + 2.0f * pad + 10.0f * k, h = ts.y + 1.6f * pad;
+    float x = ds.x - 28.0f * k - w + (1.0f - in) * 40.0f * k;
+    ImVec2 p0(x, y - h), p1(x + w, y);
+    dl->AddRectFilled(p0, p1, fade(th().card, a * 0.96f), 10.0f * k);
+    dl->AddRect(p0, p1, fade(IM_COL32(255, 255, 255, 28), a), 10.0f * k, 0, std::max(1.0f, k));
+    dl->AddRectFilled(p0, ImVec2(p0.x + 5.0f * k, p1.y), fade(th().accent, a), 10.0f * k, ImDrawFlags_RoundCornersLeft);
+    dl->AddText(g_font, fs, ImVec2(p0.x + pad + 5.0f * k, p0.y + 0.8f * pad), fade(th().text, a),
+                it->text.c_str(), NULL, 600.0f * k);
+    y -= h + 10.0f * k;
+  }
+}
+
+/* ---------------------------------------------------------------- metrics overlay (SuperstarsRecomp style) */
+static constexpr size_t kHistN = 300;
+static std::array<float, kHistN> g_hist{};
+static size_t g_hist_next = 0, g_hist_count = 0;
+
+static void record_frame_ms(float ms) {
+  if (ms <= 0.0f || ms > 1000.0f) return;
+  g_hist[g_hist_next] = ms;
+  g_hist_next = (g_hist_next + 1) % kHistN;
+  if (g_hist_count < kHistN) g_hist_count++;
+}
+
+static void draw_metrics(void) {
+  if (!iv("overlay_metrics", 0)) return;
+  bool show_fps = iv("overlay_fps", 1) != 0;
+  bool show_low = iv("overlay_low", 1) != 0;
+  bool show_spd = iv("overlay_speed", 0) != 0;
+  bool show_gr  = iv("overlay_graph", 1) != 0;
+  if (!show_fps && !show_low && !show_spd && !show_gr) return;
+
+  std::array<float, kHistN> samples{};
+  size_t count = g_hist_count;
+  size_t start = (g_hist_next + kHistN - count) % kHistN;
+  for (size_t i = 0; i < count; ++i) samples[i] = g_hist[(start + i) % kHistN];
+
+  double sum = 0.0;
+  size_t recent = std::min<size_t>(count, 60);
+  for (size_t i = count - recent; i < count; ++i) sum += samples[i];
+  double fps = sum > 0.0 ? (double)recent * 1000.0 / sum : 0.0;
+
+  double low = 0.0;
+  if (count > 0) {
+    std::vector<float> slow(samples.begin(), samples.begin() + (ptrdiff_t)count);
+    std::sort(slow.begin(), slow.end(), std::greater<float>());
+    size_t n = std::max<size_t>(1, (count + 99) / 100);
+    double s = 0.0;
+    for (size_t i = 0; i < n; ++i) s += slow[i];
+    if (s > 0.0) low = (double)n * 1000.0 / s;
+  }
+  double target = iv("fps_limit", 60) == 30 ? 30.0 : 60.0;
+  double speed = fps > 0.0 ? (fps / 60.0) * 100.0 : 0.0;
+
+  const float k = g_k;
+  const ImVec2 ds = ImGui::GetIO().DisplaySize;
+  const float m = 16.0f * k;
+  const int pos = std::clamp(iv("overlay_pos", 0), 0, 3);
+  ImVec2 at((pos & 1) ? ds.x - m : m, (pos & 2) ? ds.y - m : m);
+  ImGui::SetNextWindowPos(at, ImGuiCond_Always, ImVec2((pos & 1) ? 1.0f : 0.0f, (pos & 2) ? 1.0f : 0.0f));
+
+  const Theme& t = th();
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, col4(t.panel, 0.84f));
+  ImGui::PushStyleColor(ImGuiCol_Border, col4(t.accent, 0.28f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f * k, 12.0f * k));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f * k);
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(12.0f * k, 3.0f * k));
+  ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f * k, 1.0f * k));
+  const ImGuiWindowFlags wf = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings;
+  if (ImGui::Begin("##metrics", NULL, wf)) {
+    const float fs = g_fs_body * 0.82f;
+    ImGui::PushFont(g_font, fs);
+    auto rate = [&](double v) {
+      return col4(v >= target * 0.95 ? t.good : v >= target * 0.75 ? t.warn : t.bad);
+    };
+    const ImVec4 name_c = col4(t.accent2), plain = col4(t.text);
+    auto line = [&](const char* name, const ImVec4& col, const char* fmt, double v, const char* unit) {
+      ImGui::TableNextColumn(); ImGui::TextColored(name_c, "%s", name);
+      ImGui::TableNextColumn();
+      ImGui::PushFont(g_bold, fs);
+      ImGui::TextColored(col, fmt, v);
+      ImGui::PopFont();
+      if (*unit) { ImGui::SameLine(0, 5.0f * k); ImGui::TextColored(col4(t.text_off), "%s", unit); }
+    };
+    if (show_fps || show_low || show_spd) {
+      if (ImGui::BeginTable("##m", 2, ImGuiTableFlags_SizingFixedFit)) {
+        if (show_fps) line("FPS", rate(fps), "%.0f", fps, "");
+        if (show_fps && fps > 0.0) line("Frame", plain, "%.1f", 1000.0 / fps, "ms");
+        if (show_low) line("1% low", rate(low), "%.0f", low, "FPS");
+        if (show_spd) line("Speed", speed >= 95.0 ? plain : col4(t.warn), "%.0f", speed, "%");
+        ImGui::EndTable();
+      }
+    }
+    if (show_gr && count > 1) {
+      ImGui::Dummy(ImVec2(0, 3.0f * k));
+      ImVec2 p = ImGui::GetCursorScreenPos(), gs(260.0f * k, 58.0f * k);
+      ImGui::Dummy(gs);
+      ImDrawList* dl = ImGui::GetWindowDrawList();
+      dl->AddRectFilled(p, ImVec2(p.x + gs.x, p.y + gs.y), IM_COL32(255, 255, 255, 12), 6.0f * k);
+      auto y_of = [&](float ms) { return p.y + gs.y - std::clamp(ms / 50.0f, 0.0f, 1.0f) * gs.y; };
+      dl->AddLine(ImVec2(p.x, y_of(16.7f)), ImVec2(p.x + gs.x, y_of(16.7f)), IM_COL32(255, 255, 255, 36), 1.0f);
+      dl->AddLine(ImVec2(p.x, y_of(33.3f)), ImVec2(p.x + gs.x, y_of(33.3f)), IM_COL32(255, 255, 255, 36), 1.0f);
+      float dx = gs.x / (float)(kHistN - 1);
+      float x0 = p.x + gs.x - dx * (float)(count - 1);
+      std::array<ImVec2, kHistN> pts;
+      for (size_t i = 0; i < count; ++i) {
+        float x = x0 + dx * (float)i, y = y_of(samples[i]);
+        pts[i] = ImVec2(x, y);
+        ImU32 c = samples[i] > 33.4f ? ((t.bad & 0x00FFFFFFu) | (120u << 24))
+                : samples[i] > 18.0f ? ((t.warn & 0x00FFFFFFu) | (90u << 24))
+                                     : ((t.accent & 0x00FFFFFFu) | (36u << 24));
+        dl->AddRectFilled(ImVec2(x, y), ImVec2(x + dx + 0.5f, p.y + gs.y), c);
+      }
+      dl->AddPolyline(pts.data(), (int)count, (t.accent & 0x00FFFFFFu) | (230u << 24), 0, std::max(1.0f, 1.5f * k));
+    }
+    ImGui::PopFont();
+  }
+  ImGui::End();
+  ImGui::PopStyleVar(4);
+  ImGui::PopStyleColor(2);
+}
 
 /* ---------------------------------------------------------------- navigation */
+static int pad_line(int row) { return row < 14 ? row : row == 22 ? 14 : row == 23 ? 15 : -1; }
+
 struct Nav { bool up, down, left, right, accept, back, prev_tab, next_tab; };
-static Nav g_nav;               /* this frame's menu actions, from the keyboard and the pad */
-static bool g_pad_hints;        /* the last menu input came from a pad: the footer shows pad buttons */
-static unsigned g_pad_now;      /* pad buttons held, for d-pad auto repeat */
+static Nav g_nav;
+static bool g_pad_hints;
+static unsigned g_pad_now;
 
 static void drain(void) {
   ImGuiIO& io = ImGui::GetIO();
-  bool typing = io.WantTextInput;   /* a text box has the keyboard (as of last frame): keys type, they don't navigate */
-  static bool held[256];            /* keys down: an auto-repeat press can't answer a key change it started */
+  bool typing = io.WantTextInput;
+  static bool held[256];
   g_nav = Nav();
   q_lock();
   for (int i = 0; i < g_qn; i++) {
@@ -230,13 +479,20 @@ static void drain(void) {
     switch (e.type) {
       case EV_KEY: {
         bool rep = held[e.a & 255]; held[e.a & 255] = e.b != 0;
-        if (g_capture >= HOTKEY_ROW && e.b) { g_pad_hints = false; if (!rep && hotkey_set(g_capture - HOTKEY_ROW, e.a)) g_capture = -1; break; }
-        if (g_capture >= 0 && e.b) { g_pad_hints = false; if (!rep && keybind_set(g_capture, e.a)) g_capture = -1; break; }   /* the press is the answer */
-        /* ImGui gets releases always (no key stays held there) and presses only while typing, so Tab and the arrows
-           can't move its own focus around */
+        if (g_capture >= HOTKEY_ROW && e.b) {
+          g_pad_hints = false;
+          if (!rep && hotkey_set(g_capture - HOTKEY_ROW, e.a)) { g_capture = -1; notify("Shortcut updated."); }
+          break;
+        }
+        if (g_capture >= 0 && e.b) {
+          g_pad_hints = false;
+          if (!rep && keybind_set(g_capture, e.a)) g_capture = -1;
+          break;
+        }
         ImGuiKey k = vk_to_key(e.a);
         if (k != ImGuiKey_None && (typing || !e.b)) io.AddKeyEvent(k, e.b != 0);
-        if (e.a == VK_CONTROL) io.AddKeyEvent(ImGuiMod_Ctrl, e.b != 0); if (e.a == VK_SHIFT) io.AddKeyEvent(ImGuiMod_Shift, e.b != 0);
+        if (e.a == VK_CONTROL) io.AddKeyEvent(ImGuiMod_Ctrl, e.b != 0);
+        if (e.a == VK_SHIFT) io.AddKeyEvent(ImGuiMod_Shift, e.b != 0);
         if (!e.b || typing) break;
         g_pad_hints = false;
         switch (e.a) {
@@ -246,9 +502,9 @@ static void drain(void) {
           case 'Q': case VK_PRIOR: g_nav.prev_tab = true; break;
           case 'E': case VK_NEXT: case VK_TAB: g_nav.next_tab = true; break;
         }
-        break; }
-      case EV_CHAR: if (typing) io.AddInputCharacter((unsigned)e.a); break;   /* not the Space that opened a text box */
-      case EV_BACK: g_nav.back = true; break;
+        break;
+      }
+      case EV_CHAR: if (typing) io.AddInputCharacter((unsigned)e.a); break;
       case EV_MOUSE_POS: io.AddMousePosEvent((float)e.a, (float)e.b); break;
       case EV_MOUSE_BTN: g_pad_hints = false; io.AddMouseButtonEvent(e.a, e.b != 0); break;
       case EV_WHEEL: io.AddMouseWheelEvent(0, e.f); break;
@@ -256,24 +512,26 @@ static void drain(void) {
         unsigned now = (unsigned)e.a, hit = now & ~(unsigned)e.b;
         g_pad_now = now;
         if (hit) g_pad_hints = true;
-        if (g_capture >= 0) {   /* a controller button is the answer; the stick and rows without a controller button wait */
-          int line = pad_line(g_capture), src = padbind_from_phys(hit & 0x3FFFF);
-          if (line >= 0 && src >= 0) { padbind_set(line, src); g_capture = -1; }
+        if (g_capture >= 0) {
+          if (g_capture < HOTKEY_ROW) {
+            int line = pad_line(g_capture), src = padbind_from_phys(hit & 0x3FFFF);
+            if (line >= 0 && src >= 0) { padbind_set(line, src); g_capture = -1; }
+          }
           break;
         }
-        hit |= hit >> 18;   /* the left stick moves like the d-pad */
+        hit |= hit >> 18;   /* left stick moves like d-pad */
         if (hit & 0x0001) g_nav.up = true; if (hit & 0x0002) g_nav.down = true;
         if (hit & 0x0004) g_nav.left = true; if (hit & 0x0008) g_nav.right = true;
         if (hit & 0x1000) g_nav.accept = true; if (hit & 0x2000) g_nav.back = true;
         if (hit & 0x0100) g_nav.prev_tab = true; if (hit & 0x0200) g_nav.next_tab = true;
-        break; }
+        break;
+      }
     }
   }
   g_qn = 0;
   q_unlock();
 }
 
-/* a held d-pad direction repeats after 0.4 s, every 0.08 s (pads only send changes; the keyboard repeats by itself) */
 static void pad_repeat(float dt) {
   static float held[4];
   bool* dir[4] = {&g_nav.up, &g_nav.down, &g_nav.left, &g_nav.right};
@@ -284,20 +542,19 @@ static void pad_repeat(float dt) {
   }
 }
 
-/* ---------------------------------------------------------------- button glyphs, drawn, no image files */
-/* kind 0 round face button, 1 shoulder, 2 small round (+ -), 3 d-pad with one arm lit (dir 0 up, 1 down, 2 left,
-   3 right; -1 = up and down lit), 4 stick (L or R) with an arrow (dir as the d-pad; -1 = click), 5 keyboard key */
-static void glyph(int kind, const char* label, int dir, float h = 0, ImU32 txt = C_TEXT) {
+/* ---------------------------------------------------------------- button glyphs & footer badges */
+static void glyph(int kind, const char* label, int dir, float h = 0, ImU32 txt = 0) {
   if (h <= 0) h = ImGui::GetFrameHeight();
-  ImFont* f = g_bold; float fs = h * 0.5f;
-  float w = kind == 1 ? h * 1.5f : kind == 5 ? fmaxf(h, f->CalcTextSizeA(fs, FLT_MAX, 0, label).x + h * 0.6f) : h;
+  if (!txt) txt = th().text;
+  float fs = h * 0.52f;
+  float w = kind == 1 ? h * 1.48f : kind == 5 ? fmaxf(h, g_bold->CalcTextSizeA(fs, FLT_MAX, 0, label).x + h * 0.56f) : h;
   ImVec2 p = ImGui::GetCursorScreenPos(), c(p.x + w * 0.5f, p.y + h * 0.5f);
   ImDrawList* d = ImGui::GetWindowDrawList();
-  const ImU32 fill = IM_COL32(44, 49, 70, 255), edge = IM_COL32(170, 176, 198, 255), lit = C_ACCENT;
-  float r = h * 0.45f;
-  if (kind == 0 || kind == 2 || kind == 4) { float rr = kind == 2 ? r * 0.8f : r; d->AddCircleFilled(c, rr, fill); d->AddCircle(c, rr, edge, 0, 1.5f); }
-  if (kind == 1) { d->AddRectFilled(ImVec2(p.x, p.y + h * 0.12f), ImVec2(p.x + w, p.y + h * 0.88f), fill, h * 0.3f); d->AddRect(ImVec2(p.x, p.y + h * 0.12f), ImVec2(p.x + w, p.y + h * 0.88f), edge, h * 0.3f, 0, 1.5f); }
-  if (kind == 5) { d->AddRectFilled(ImVec2(p.x, p.y + h * 0.08f), ImVec2(p.x + w, p.y + h * 0.92f), fill, h * 0.18f); d->AddRect(ImVec2(p.x, p.y + h * 0.08f), ImVec2(p.x + w, p.y + h * 0.92f), edge, h * 0.18f, 0, 1.5f); }
+  const ImU32 fill = fade(mix(th().panel, th().text, 0.14f)), edge = fade(mix(th().panel, th().text, 0.52f)), lit = fade(th().accent);
+  float r = h * 0.44f;
+  if (kind == 0 || kind == 2 || kind == 4) { float rr = kind == 2 ? r * 0.8f : r; d->AddCircleFilled(c, rr, fill); d->AddCircle(c, rr, edge, 0, 1.4f); }
+  if (kind == 1) { d->AddRectFilled(ImVec2(p.x, p.y + h * 0.12f), ImVec2(p.x + w, p.y + h * 0.88f), fill, h * 0.3f); d->AddRect(ImVec2(p.x, p.y + h * 0.12f), ImVec2(p.x + w, p.y + h * 0.88f), edge, h * 0.3f, 0, 1.4f); }
+  if (kind == 5) { d->AddRectFilled(ImVec2(p.x, p.y + h * 0.08f), ImVec2(p.x + w, p.y + h * 0.92f), fill, h * 0.2f); d->AddRect(ImVec2(p.x, p.y + h * 0.08f), ImVec2(p.x + w, p.y + h * 0.92f), edge, h * 0.2f, 0, 1.4f); }
   if (kind == 3) {
     float a = h * 0.16f, b = r;
     const ImVec2 arm[4][2] = {{ImVec2(c.x - a, c.y - b), ImVec2(c.x + a, c.y - a)}, {ImVec2(c.x - a, c.y + a), ImVec2(c.x + a, c.y + b)},
@@ -307,254 +564,14 @@ static void glyph(int kind, const char* label, int dir, float h = 0, ImU32 txt =
     d->AddRect(ImVec2(c.x - a, c.y - b), ImVec2(c.x + a, c.y + b), edge, 2); d->AddRect(ImVec2(c.x - b, c.y - a), ImVec2(c.x + b, c.y + a), edge, 2);
   } else if (kind == 4 && dir >= 0) {
     static const float dx[4] = {0, 0, -1, 1}, dy[4] = {-1, 1, 0, 0};
-    float t = r * 0.95f, s2 = r * 0.35f, x = c.x + dx[dir] * t, y = c.y + dy[dir] * t;   /* arrow tip on the rim */
+    float t = r * 0.92f, s2 = r * 0.34f, x = c.x + dx[dir] * t, y = c.y + dy[dir] * t;
     d->AddTriangleFilled(ImVec2(x, y), ImVec2(x - dx[dir] * s2 - dy[dir] * s2, y - dy[dir] * s2 - dx[dir] * s2),
                          ImVec2(x - dx[dir] * s2 + dy[dir] * s2, y - dy[dir] * s2 + dx[dir] * s2), lit);
-  } else if (kind == 4) d->AddCircle(c, r * 0.6f, lit, 0, 2);   /* click: a pressed ring */
-  if (label && kind != 3) { ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0, label); d->AddText(f, fs, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), txt, label); }
+  } else if (kind == 4) d->AddCircle(c, r * 0.58f, lit, 0, 2);
+  if (label && kind != 3) { ImVec2 ts = g_bold->CalcTextSizeA(fs, FLT_MAX, 0, label); d->AddText(g_bold, fs, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), fade(txt), label); }
   ImGui::Dummy(ImVec2(w, h));
 }
 
-/* ---------------------------------------------------------------- rows */
-static int g_tab, g_sel, g_row, g_nrows;
-static bool g_moved;                 /* the focus moved by keys or pad this frame: scroll it into view */
-static const char* g_help;           /* the focused row's description, shown in the footer */
-static float g_rowh, g_valw;
-
-struct Row { bool focus, pressed, active; ImVec2 a, b; float vx0, vx1; };   /* value area: vx0..vx1 */
-
-/* every row starts here: one hit area (all of it, or only the label part when a widget sits in the value area),
-   the focus highlight and the label. Call row_end() after */
-static Row row(const char* label, const char* help, bool label_only_hit = false, ImU32 label_col = 0) {
-  Row r; int i = g_row++;
-  ImGuiIO& io = ImGui::GetIO();
-  float w = ImGui::GetContentRegionAvail().x, h = g_rowh, s = g_scale;
-  ImVec2 p = ImGui::GetCursorScreenPos();
-  if (i == g_sel && g_moved) {
-    float top = ImGui::GetWindowPos().y, bot = top + ImGui::GetWindowHeight();
-    if (p.y < top || p.y + h > bot) ImGui::SetScrollHereY(0.35f);
-  }
-  ImGui::PushID(i);
-  r.pressed = ImGui::InvisibleButton("##row", ImVec2(label_only_hit ? w - g_valw : w, h));
-  r.active = ImGui::IsItemActive();
-  bool hover = ImGui::IsItemHovered();
-  if (hover && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) g_sel = i;   /* only a moving pointer takes the focus from the pad */
-  if (r.pressed || ImGui::IsItemActivated()) g_sel = i;
-  r.focus = i == g_sel;
-  if (r.focus) g_help = help;
-  r.a = p; r.b = ImVec2(p.x + w, p.y + h); r.vx1 = r.b.x - 16 * s; r.vx0 = r.vx1 - g_valw + 16 * s;
-  ImDrawList* d = ImGui::GetWindowDrawList();
-  if (r.focus) { d->AddRectFilled(r.a, r.b, C_FOCUS, 10 * s); d->AddRectFilled(r.a, ImVec2(p.x + 4 * s, r.b.y), C_ACCENT, 2 * s); }
-  else if (hover) d->AddRectFilled(r.a, r.b, C_HOVER, 10 * s);
-  float ty = p.y + (h - ImGui::GetFontSize()) * 0.5f;
-  d->AddText(r.focus ? g_bold : g_font, ImGui::GetFontSize(), ImVec2(p.x + 20 * s, ty), label_col ? label_col : r.focus ? C_TEXT : C_LABEL, label);
-  return r;
-}
-static void row_end(void) { ImGui::PopID(); }
-
-static void value_text(const Row& r, const char* t, ImU32 col, float x0, float x1, bool center) {
-  ImDrawList* d = ImGui::GetWindowDrawList();
-  ImVec2 ts = ImGui::CalcTextSize(t);
-  float x = center ? (x0 + x1 - ts.x) * 0.5f : x1 - ts.x; if (x < x0) x = x0;
-  d->PushClipRect(ImVec2(x0, r.a.y), ImVec2(x1, r.b.y), true);
-  d->AddText(ImVec2(x, r.a.y + (g_rowh - ts.y) * 0.5f), col, t);
-  d->PopClipRect();
-}
-
-static bool switch_row(const char* label, bool* v, const char* help) {
-  Row r = row(label, help);
-  bool was = *v;
-  if (r.pressed || (r.focus && g_nav.accept)) *v = !*v;
-  if (r.focus && g_nav.left) *v = false;
-  if (r.focus && g_nav.right) *v = true;
-  float s = g_scale, th = g_rowh * 0.46f, tw = th * 1.9f, cy = (r.a.y + r.b.y) * 0.5f;
-  ImVec2 a(r.vx1 - tw, cy - th * 0.5f), b(r.vx1, cy + th * 0.5f);
-  ImDrawList* d = ImGui::GetWindowDrawList();
-  d->AddRectFilled(a, b, *v ? C_ACCENT : C_TRACK, th * 0.5f);
-  float kx = *v ? b.x - th * 0.5f : a.x + th * 0.5f;
-  d->AddCircleFilled(ImVec2(kx, cy), th * 0.5f - 3 * s, *v ? C_ON_ACCENT : C_KNOB, 24);
-  value_text(r, *v ? "On" : "Off", *v ? C_TEXT : C_MUTED, r.vx0, a.x - 12 * s, false);
-  row_end();
-  return *v != was;
-}
-static bool toggle(const char* label, const char* key, int def, const char* help) {
-  bool on = iv(key, def) != 0;
-  if (switch_row(label, &on, help)) seti(key, on ? 1 : 0);
-  return on;
-}
-
-/* left/right (or a click on either half) steps through the choices, A steps forward */
-static bool choice_row(const char* label, const char* const* names, int n, int* sel, const char* help) {
-  Row r = row(label, help);
-  int was = *sel;
-  if (n > 0) {
-    ImGuiIO& io = ImGui::GetIO();
-    if (r.pressed) *sel += io.MousePos.x < (r.vx0 + r.vx1) * 0.5f && io.MousePos.x >= r.vx0 ? -1 : 1;
-    if (r.focus && g_nav.left) (*sel)--;
-    if (r.focus && (g_nav.right || g_nav.accept)) (*sel)++;
-    *sel = (*sel % n + n) % n;
-  }
-  float s = g_scale, cy = (r.a.y + r.b.y) * 0.5f, t = g_rowh * 0.14f;
-  ImU32 arrow = r.focus ? C_ACCENT : C_MUTED;
-  ImDrawList* d = ImGui::GetWindowDrawList();
-  d->AddTriangleFilled(ImVec2(r.vx0, cy), ImVec2(r.vx0 + t * 1.3f, cy - t), ImVec2(r.vx0 + t * 1.3f, cy + t), arrow);
-  d->AddTriangleFilled(ImVec2(r.vx1, cy), ImVec2(r.vx1 - t * 1.3f, cy - t), ImVec2(r.vx1 - t * 1.3f, cy + t), arrow);
-  value_text(r, n > 0 ? names[*sel] : "", C_TEXT, r.vx0 + t * 2.4f, r.vx1 - t * 2.4f, true);
-  if (n > 1 && n <= 12) {   /* small dots: where this choice sits in the list */
-    float gap = 9 * s, x = (r.vx0 + r.vx1) * 0.5f - gap * (n - 1) * 0.5f, y = r.b.y - 7 * s;
-    for (int i = 0; i < n; i++) d->AddCircleFilled(ImVec2(x + gap * i, y), 2.2f * s, i == *sel ? arrow : C_TRACK, 8);
-  }
-  row_end();
-  return *sel != was;
-}
-/* an .ini choice; numbers compare as numbers ("1.0" = "1") */
-static void combo(const char* label, const char* key, const char* const* names, const char* const* values, int n, const char* def, const char* help) {
-  const char* cur = ini_value(key, def); int sel = 0;
-  for (int i = 0; i < n; i++) if (!strcmp(cur, values[i]) || (values[i][0] >= '0' && values[i][0] <= '9' && atof(cur) == atof(values[i]))) { sel = i; break; }
-  if (choice_row(label, names, n, &sel, help)) ini_set_apply(key, values[sel]);
-}
-
-static bool slider_row(const char* label, int* v, int lo, int hi, int step, const char* fmt, const char* help) {
-  Row r = row(label, help);
-  int was = *v;
-  float s = g_scale, cy = (r.a.y + r.b.y) * 0.5f, numw = ImGui::CalcTextSize("100%").x + 14 * s;
-  float x0 = r.vx0, x1 = r.vx1 - numw;
-  ImGuiIO& io = ImGui::GetIO();
-  if (r.active && io.MouseDown[0] && io.MouseClickedPos[0].x >= x0 - 8 * s) {   /* drag on the bar sets the value */
-    float t = (io.MousePos.x - x0) / (x1 - x0); t = t < 0 ? 0 : t > 1 ? 1 : t;
-    *v = lo + (int)((hi - lo) * t / step + 0.5f) * step;
-  }
-  if (r.focus && g_nav.left) *v -= step;
-  if (r.focus && g_nav.right) *v += step;
-  if (*v < lo) *v = lo; if (*v > hi) *v = hi;
-  float t = (float)(*v - lo) / (hi - lo), th = 6 * s, kx = x0 + (x1 - x0) * t;
-  ImDrawList* d = ImGui::GetWindowDrawList();
-  d->AddRectFilled(ImVec2(x0, cy - th * 0.5f), ImVec2(x1, cy + th * 0.5f), C_TRACK, th);
-  d->AddRectFilled(ImVec2(x0, cy - th * 0.5f), ImVec2(kx, cy + th * 0.5f), C_ACCENT, th);
-  d->AddCircleFilled(ImVec2(kx, cy), 10 * s, r.focus ? C_ACCENT : C_KNOB, 24);
-  char num[16]; snprintf(num, sizeof num, fmt, *v);
-  value_text(r, num, C_TEXT, x1, r.vx1, false);
-  row_end();
-  return *v != was;
-}
-
-static bool button_row(const char* label, const char* help, const char* value = NULL, ImU32 col = 0) {
-  Row r = row(label, help, false, col);
-  bool go = r.pressed || (r.focus && g_nav.accept);
-  float cy = (r.a.y + r.b.y) * 0.5f, t = g_rowh * 0.12f;
-  ImU32 c = r.focus ? C_ACCENT : C_MUTED;
-  ImDrawList* d = ImGui::GetWindowDrawList();
-  d->AddLine(ImVec2(r.vx1 - t, cy - t), ImVec2(r.vx1, cy), c, 2.2f * g_scale); d->AddLine(ImVec2(r.vx1, cy), ImVec2(r.vx1 - t, cy + t), c, 2.2f * g_scale);
-  if (value) value_text(r, value, C_MUTED, r.vx0, r.vx1 - t * 2.5f, false);
-  row_end();
-  return go;
-}
-
-/* a text box in the value area: click it, or A/Enter on the row, then type; Enter or a click elsewhere ends it */
-static bool text_row(const char* label, char* buf, int size, const char* help) {
-  Row r = row(label, help, true);
-  ImGui::SetCursorScreenPos(ImVec2(r.vx0, r.a.y + (g_rowh - ImGui::GetFrameHeight()) * 0.5f));
-  if (r.focus && g_nav.accept) ImGui::SetKeyboardFocusHere();
-  ImGui::SetNextItemWidth(r.vx1 - r.vx0);
-  ImGui::PushStyleColor(ImGuiCol_Border, r.focus ? C_ACCENT : C_LINE); ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1);
-  bool ch = ImGui::InputText("##t", buf, size);
-  if (ImGui::IsItemActivated()) g_sel = g_row - 1;
-  ImGui::PopStyleVar(); ImGui::PopStyleColor();
-  ImGui::SetCursorScreenPos(ImVec2(r.a.x, r.b.y));
-  ImGui::Dummy(ImVec2(0, 0));
-  row_end();
-  return ch;
-}
-
-static void section(const char* t) {
-  ImGui::Dummy(ImVec2(0, 10 * g_scale));
-  ImGui::PushFont(g_bold, 0.0f); ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 20 * g_scale);
-  ImGui::PushStyleColor(ImGuiCol_Text, col4(C_ACCENT)); ImGui::TextUnformatted(t); ImGui::PopStyleColor(); ImGui::PopFont();
-  ImGui::Dummy(ImVec2(0, 2 * g_scale));
-}
-static void info(ImU32 c, const char* fmt, ...) {
-  float x = ImGui::GetCursorPosX(); ImGui::SetCursorPosX(x + 20 * g_scale);
-  ImGui::PushTextWrapPos(ImGui::GetContentRegionMax().x - 16 * g_scale);
-  ImGui::PushStyleColor(ImGuiCol_Text, col4(c)); va_list a; va_start(a, fmt); ImGui::TextWrappedV(fmt, a); va_end(a); ImGui::PopStyleColor();
-  ImGui::PopTextWrapPos();
-  ImGui::Dummy(ImVec2(0, 2 * g_scale));
-}
-
-/* ---------------------------------------------------------------- tabs */
-static const char* const NEXT_START = "Applies the next time the game starts.";
-
-static void tab_game(void) {
-  if (button_row("Resume", "Back to the game. Esc or B do the same.")) set_open(0);
-  bool fs = backend_is_fullscreen() != 0;
-  if (switch_row("Fullscreen", &fs, "F11 or Alt+Enter also switch it.")) { backend_request_fullscreen(fs ? 1 : 0); seti("fullscreen", fs ? 1 : 0); }
-  toggle("Skip the opening movie", "skip_intro", 1, "Plays only 1 second of the 3-minute intro. Applies the next time the game starts.");
-  static const char* const ln[] = {"English (US)", "English (UK)", "Portuguese (Brazil)", "Spanish (Latin America)", "Spanish (Spain)", "French", "German", "Italian", "Japanese"};
-  static const char* const lv[] = {"1", "12", "17", "14", "5", "2", "3", "4", "0"};
-  combo("Game language", "language", ln, lv, 9, "1", NEXT_START);
-  if (button_row("Quit game", "Closes OpenJamboree. Anything the game hasn't saved is lost.", NULL, C_DANGER)) g_quit_ask = true;
-}
-
-static void tab_graphics(void) {
-  section("Image quality");
-  static const char* const dn[] = {"TV mode: 1080p (sharper)", "Handheld mode: 720p (lighter)"};
-  static const char* const dv[] = {"1", "0"};
-  combo("Console mode", "docked", dn, dv, 2, "1", "The game draws in 1080p in TV mode and 720p in handheld mode. Applies the next time the game starts.");
-  static const char* const rn[] = {"25% (weakest PCs)", "50% (fastest)", "75%", "100% (native)", "125%", "150%", "200%", "250%", "300%", "400%"};
-  static const char* const rv[] = {"0.25", "0.5", "0.75", "1", "1.25", "1.5", "2", "2.5", "3", "4"};
-  combo("Internal resolution", "resolution", rn, rv, 10, "1",
-        "3D resolution relative to the console's. 1080p x 150% = 1620p, x 200% = 4K; cards like an RTX 3060 handle 150% to 200%. Changes right away.");
-  toggle("Dynamic resolution", "dynamic_resolution", 0, "Lowers the resolution by itself when the graphics card can't keep up, to hold 60 FPS.");
-  if (iv("dynamic_resolution", 0)) {
-    int m = (int)(fv("dynamic_resolution_min", 0.6f) * 100 + 0.5f);
-    if (slider_row("Minimum resolution", &m, 25, 100, 5, "%d%%", "How low dynamic resolution may go.")) setf("dynamic_resolution_min", m / 100.0f);
-  }
-  { float vm; int w, h; gpu_gl_res_info(&vm, &w, &h); float f = fv("resolution", 1);
-    if (w > 0 && h > 0) info(C_MUTED, "Rendering the 3D scene at %d x %d%s", (int)(w * f + 0.5f), (int)(h * f + 0.5f),
-                             vm > 1 && f > vm + 0.01f ? " (limited by the graphics card's free memory)" : ""); }
-  { /* aspect_ratio (main.c swr_aspect_ini); compared as text: combo's number match would take "16:10" for "16:9" */
-    static const char* const arn[] = {"16:9 (console)", "16:10", "21:9", "32:9", "Window's shape"};
-    static const char* const arv[] = {"16:9", "16:10", "21:9", "32:9", "window"};
-    const char* cur = ini_value("aspect_ratio", "16:9"); int sel = 0;
-    for (int i = 0; i < 5; i++) if (!strcmp(cur, arv[i])) sel = i;
-    if (choice_row("Aspect ratio", arn, 5, &sel, "21:9 and 32:9 show more of the scene at the sides on ultrawide screens. "
-                   "Window's shape fills the window. Raise the internal resolution for a sharper wide picture. Changes right away."))
-      ini_set_apply("aspect_ratio", arv[sel]);
-    if (sel) toggle("Widescreen HUD", "wide_hud", 1, "On keeps the HUD and menus at their normal shape, centred. Off stretches them to the screen.");
-  }
-  static const char* const an[] = {"Game default", "2x", "4x", "8x", "16x"};
-  static const char* const av[] = {"0", "2", "4", "8", "16"};
-  combo("Texture filtering", "anisotropic_filtering", an, av, 5, "0",
-        "Anisotropic filtering keeps roads and floors sharp at an angle. 16x costs little on most graphics cards.");
-  toggle("Shadows", "shadows", 1, "Turning them off gains FPS on weak graphics cards.");
-  section("Loading");
-  toggle("Save converted textures to disk", "texture_cache", 1, "Makes loading screens much shorter from the second time on. Applies the next time the game starts.");
-  section("Smoothness");
-  static const char* const fn[] = {"60 (like the console)", "30 (weak PCs)", "90", "120", "Unlimited"};
-  static const char* const fvv[] = {"60", "30", "90", "120", "0"};
-  combo("FPS limit", "fps_limit", fn, fvv, 5, "60",
-        "60 matches the console. 30 draws every other frame while the game keeps its normal speed. Above 60 only works the graphics card harder.");
-  toggle("FPS counter", "show_fps", 0, "Frames per second and frame time in the top-left corner. Not in screenshots or recordings.");
-  { /* lsfg/lsfg_target/lsfg_multiplier (main.c lsfg_ini); generation only inserts displayed images, the game's own 60 Hz update never changes */
-    static const char* const lfn[] = {"Off", "Up to 60 (smooth the dips)", "120 (x2, smoother)"};
-    int sel = !strcmp(ini_value("lsfg", "1"), "0") ? 0 : atoi(ini_value("lsfg_target", "60")) >= 120 ? 2 : 1;
-    if (choice_row("Frame generation", lfn, 3, &sel, "Generated images between real frames smooth the motion past 60 FPS. Needs your own Lossless.dll; "
-                   "the game stays at 60 and generation pauses in online play. Enabling it after starting with it off needs a restart."))
-      { ini_set_apply("lsfg", sel ? "1" : "0");
-        if (sel) { ini_set_apply("lsfg_target", sel == 2 ? "120" : "60"); ini_set_apply("lsfg_multiplier", "2"); } }
-  }
-  toggle("Force V-Sync", "forced_vsync", 0, "Removes tearing, but can lower the FPS on slow PCs.");
-  toggle("Compile shaders in the background", "shader_thread", 1, "Avoids small hitches when a new effect shows up.");
-}
-
-static void tab_audio(void) {
-  int vol = iv("volume", 100);
-  if (slider_row("Game volume", &vol, 0, 100, 5, "%d%%", "Changes right away.")) seti("volume", vol);
-  toggle("Smooth audio slowdown", "audio_slowdown", 1, "When the PC can't keep up, the sound slows down smoothly instead of crackling. Every sound still plays.");
-}
-
-/* controller buttons (main.c PAD_NAMES order: A B X Y LB RB LT RT Back Start Up Down Left Right LS RS, XInput's layout,
-   which SDL gives every pad) as each controller labels them. kind: backend_pad_kind (0 none = Xbox names, 1 Xbox,
-   2 PlayStation 4, 3 PlayStation 5, 4 Switch, where the bottom button is B) */
 static const char* pad_label(int src, int kind) {
   static const char* const xb[16] = {"A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "D-pad up", "D-pad down", "D-pad left", "D-pad right", "LS click", "RS click"};
   static const char* const ps[16] = {"Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2", "Share", "Options", "D-pad up", "D-pad down", "D-pad left", "D-pad right", "L3", "R3"};
@@ -563,26 +580,510 @@ static const char* pad_label(int src, int kind) {
   if (kind == 2 || kind == 3) return kind == 3 && src == 8 ? "Create" : ps[src];
   return kind == 4 ? ns[src] : xb[src];
 }
+
 static void pad_glyph(int src, int kind, float h) {
   ImVec2 p = ImGui::GetCursorScreenPos(), c(p.x + h * 0.5f, p.y + h * 0.5f);
   bool ps = kind == 2 || kind == 3;
-  if (src < 4 && ps) {   /* PlayStation shapes, in their usual colors */
+  if (src < 4 && ps) {
     glyph(0, NULL, -1, h);
-    ImDrawList* d = ImGui::GetWindowDrawList(); float r = h * 0.2f, t = 2.2f * g_scale;
-    if (src == 0) { ImU32 k = IM_COL32(124, 178, 236, 255); d->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), k, t); d->AddLine(ImVec2(c.x + r, c.y - r), ImVec2(c.x - r, c.y + r), k, t); }
-    if (src == 1) d->AddCircle(c, r * 1.1f, IM_COL32(240, 112, 112, 255), 20, t);
-    if (src == 2) d->AddRect(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), IM_COL32(222, 140, 212, 255), 0, 0, t);
-    if (src == 3) d->AddTriangle(ImVec2(c.x, c.y - r * 1.2f), ImVec2(c.x + r * 1.15f, c.y + r * 0.85f), ImVec2(c.x - r * 1.15f, c.y + r * 0.85f), IM_COL32(86, 212, 172, 255), t);
-  } else if (src < 4) {   /* Xbox letters in their colors; Switch letters plain */
+    ImDrawList* d = ImGui::GetWindowDrawList(); float r = h * 0.2f, t = 2.1f * g_k;
+    if (src == 0) { ImU32 k = fade(IM_COL32(124, 178, 236, 255)); d->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), k, t); d->AddLine(ImVec2(c.x + r, c.y - r), ImVec2(c.x - r, c.y + r), k, t); }
+    if (src == 1) d->AddCircle(c, r * 1.08f, fade(IM_COL32(240, 112, 112, 255)), 20, t);
+    if (src == 2) d->AddRect(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), fade(IM_COL32(222, 140, 212, 255)), 0, 0, t);
+    if (src == 3) d->AddTriangle(ImVec2(c.x, c.y - r * 1.15f), ImVec2(c.x + r * 1.1f, c.y + r * 0.85f), ImVec2(c.x - r * 1.1f, c.y + r * 0.85f), fade(IM_COL32(86, 212, 172, 255)), t);
+  } else if (src < 4) {
     static const ImU32 xc[4] = {IM_COL32(110, 200, 80, 255), IM_COL32(232, 88, 84, 255), IM_COL32(70, 148, 232, 255), IM_COL32(244, 196, 50, 255)};
-    glyph(0, pad_label(src, kind), -1, h, kind == 4 ? C_TEXT : xc[src]);
+    glyph(0, pad_label(src, kind), -1, h, kind == 4 ? th().text : xc[src]);
   } else if (src < 8) glyph(1, pad_label(src, kind), -1, h);
   else if (src < 10) { if (kind == 4) glyph(2, pad_label(src, kind), -1, h); else glyph(5, pad_label(src, kind), -1, h); }
   else if (src < 14) glyph(3, NULL, src - 10, h);
   else glyph(4, src == 14 ? "L" : "R", -1, h);
 }
 
-/* same order as INI_KEYS in main.c */
+static int g_test_pad;
+static int pad_kind(void) { return g_test_pad ? g_test_pad : backend_pad_kind(); }
+
+/* SuperstarsRecomp-style pill badge for footer hints */
+struct FooterHint { const char* badge; const char* text; };
+static float draw_badge(ImDrawList* dl, ImVec2 pos, float h, const char* label) {
+  float fs = h * 0.62f;
+  ImVec2 ts = g_bold->CalcTextSizeA(fs, FLT_MAX, 0, label);
+  float w = std::max(h, ts.x + h * 0.6f);
+  dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), fade(th().text), h * 0.5f);
+  dl->AddText(g_bold, fs, ImVec2(pos.x + (w - ts.x) * 0.5f, pos.y + (h - ts.y) * 0.5f),
+              fade((th().panel & 0x00FFFFFFu) | 0xFF000000u), label);
+  return w;
+}
+static void draw_footer_hints(ImDrawList* dl, float cx, float cy, float h, const FooterHint* list, int n) {
+  float fs = h * 0.78f, gap = h * 0.35f, spacing = h * 1.1f;
+  float total = 0.0f;
+  for (int i = 0; i < n; ++i) {
+    float bw = 0.0f;
+    if (list[i].badge) {
+      ImVec2 ts = g_bold->CalcTextSizeA(h * 0.62f, FLT_MAX, 0, list[i].badge);
+      bw = std::max(h, ts.x + h * 0.6f) + gap;
+    }
+    total += bw + g_font->CalcTextSizeA(fs, FLT_MAX, 0, list[i].text).x + (i + 1 < n ? (*list[i].text ? spacing : 0.0f) : 0.0f);
+  }
+  float x = cx - total * 0.5f;
+  for (int i = 0; i < n; ++i) {
+    if (list[i].badge) x += draw_badge(dl, ImVec2(x, cy - h * 0.5f), h, list[i].badge) + gap;
+    ImVec2 ts = g_font->CalcTextSizeA(fs, FLT_MAX, 0, list[i].text);
+    dl->AddText(g_font, fs, ImVec2(x, cy - ts.y * 0.5f), fade(th().text_dim), list[i].text);
+    x += ts.x + (*list[i].text ? spacing : 0.0f);
+  }
+}
+
+/* ---------------------------------------------------------------- two-pane option rows (SuperstarsRecomp style) */
+static int g_tab, g_sel, g_row, g_nrows;
+static bool g_moved;
+static float g_capture_left;
+
+namespace rows {
+
+static std::string g_desc_hover, g_desc_focus, g_desc_shown, g_desc_first, g_note;
+static float g_desc_alpha = 1.0f;
+static bool g_next_disabled = false;
+static int g_indent = 0;
+static float g_left_ratio = 0.56f;
+
+static std::string upper_ascii(const char* s) {
+  std::string out;
+  for (const unsigned char* p = (const unsigned char*)s; *p; ++p)
+    out += (*p >= 'a' && *p <= 'z') ? (char)(*p - 32) : (char)*p;
+  return out;
+}
+
+static void disable_next(void) { g_next_disabled = true; }
+static void indent(int step) { g_indent = std::max(0, g_indent + step); }
+static void page_note(const char* text) { g_note = text ? text : ""; }
+
+static void begin(const char* id, float left_ratio = 0.56f) {
+  static std::string last_page;
+  if (last_page != id) { last_page = id; g_desc_shown.clear(); g_desc_alpha = 1.0f; }
+  g_indent = 0; g_next_disabled = false; g_left_ratio = left_ratio;
+  g_desc_hover.clear(); g_desc_focus.clear(); g_desc_first.clear(); g_note.clear();
+  ImVec2 avail = ImGui::GetContentRegionAvail();
+  ImGui::PushID(id);
+  ImGui::BeginChild("##rows", ImVec2(avail.x * g_left_ratio, avail.y), ImGuiChildFlags_None);
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 8.0f * g_k));
+}
+
+static void section(const char* title) {
+  std::string t = upper_ascii(title);
+  if (ImGui::GetCursorPosY() > 4.0f) ImGui::Dummy(ImVec2(0, 14.0f * g_k));
+  ImGui::PushFont(g_bold, g_fs_body * 0.74f);
+  ImGui::PushStyleColor(ImGuiCol_Text, col4(th().accent2));
+  ImGui::TextUnformatted(t.c_str());
+  ImGui::PopStyleColor();
+  ImGui::PopFont();
+  ImVec2 p = ImGui::GetCursorScreenPos();
+  float w = ImGui::GetContentRegionAvail().x;
+  ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y - 2.0f * g_k), ImVec2(p.x + w, p.y - 2.0f * g_k),
+                                      fade(IM_COL32(255, 255, 255, 20)), std::max(1.0f, g_k));
+  ImGui::Dummy(ImVec2(0, 6.0f * g_k));
+}
+
+static void info_line(ImU32 c, const char* fmt, ...) {
+  ImGui::PushTextWrapPos(0.0f);
+  ImGui::PushStyleColor(ImGuiCol_Text, col4(c));
+  va_list a; va_start(a, fmt); ImGui::TextWrappedV(fmt, a); va_end(a);
+  ImGui::PopStyleColor();
+  ImGui::PopTextWrapPos();
+  ImGui::Dummy(ImVec2(0, 2.0f * g_k));
+}
+
+/* Core row: rounded glass card, eased highlight + left accent bar, returns 2 (click/A), -1/+1 (left/right), or 0. */
+static int base_row(const char* label, const char* value, bool changed, const char* desc,
+                    bool arrows = false, bool pulse = false, ImU32 label_col = 0) {
+  int i = g_row++;
+  bool off = g_next_disabled; g_next_disabled = false;
+  if (g_indent > 0) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + g_indent * 24.0f * g_k);
+  ImVec2 p = ImGui::GetCursorScreenPos();
+  float w = ImGui::GetContentRegionAvail().x, h = g_fs_body * 2.05f;
+  if (i == g_sel && g_moved) {
+    float top = ImGui::GetWindowPos().y, bot = top + ImGui::GetWindowHeight();
+    if (p.y < top || p.y + h > bot) ImGui::SetScrollHereY(0.35f);
+  }
+  ImGui::PushID(i);
+  bool clicked = ImGui::InvisibleButton("##row", ImVec2(w, h));
+  ImGuiID id = ImGui::GetItemID();
+  ImGuiIO& io = ImGui::GetIO();
+  bool hov = ImGui::IsItemHovered();
+  if (hov && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) g_sel = i;
+  if (clicked) g_sel = i;
+  bool foc = (i == g_sel);
+  if (foc && desc) g_desc_focus = desc;
+  if (hov && desc) g_desc_hover = desc;
+  if (g_desc_first.empty() && desc) g_desc_first = desc;
+
+  int step = 0;
+  if (!off) {
+    if (clicked || (foc && g_nav.accept)) step = 2;
+    if (foc && g_nav.left) step = -1;
+    if (foc && g_nav.right) step = 1;
+  }
+
+  float t = eased(id + 1, (hov || foc) ? 1.0f : 0.0f, 22.0f);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  float r = 10.0f * g_k, pad = 18.0f * g_k, fs = g_fs_body;
+  ImVec2 q(p.x + w, p.y + h);
+  dl->AddRectFilled(p, q, fade(mix(IM_COL32(255, 255, 255, 8), IM_COL32(255, 255, 255, 22), t)), r);
+  ImU32 border = mix(IM_COL32(255, 255, 255, off ? 10 : 18),
+                     off ? IM_COL32(255, 255, 255, 36) : th().accent, t * 0.78f);
+  dl->AddRect(p, q, fade(border), r, 0, std::max(1.0f, g_k));
+  if (t > 0.02f && !off) {
+    float bh = h * (0.45f + 0.15f * t), by0 = p.y + (h - bh) * 0.5f;
+    dl->AddRectFilled(ImVec2(p.x, by0), ImVec2(p.x + 3.5f * g_k, by0 + bh), fade(th().accent, t), 2.0f * g_k);
+  }
+  if (pulse) {
+    float a = 0.18f + 0.14f * sinf((float)g_clock_s * 6.0f);
+    dl->AddRectFilled(p, q, fade(th().accent, a), r);
+  }
+
+  float ty = p.y + (h - fs) * 0.5f;
+  ImU32 lcol = off ? th().text_off : label_col ? label_col : th().text;
+  dl->AddText(foc && !off ? g_bold : g_font, fs, ImVec2(p.x + pad, ty), fade(lcol), label);
+
+  float right = q.x - pad;
+  if (value && *value) {
+    ImVec2 vs = g_font->CalcTextSizeA(fs, FLT_MAX, 0, value);
+    if (arrows) {
+      float aw = fs * 0.40f, gap = fs * 0.50f, cy = p.y + h * 0.5f;
+      float rx = right - aw, lx = rx - gap - vs.x - gap - aw;
+      ImU32 ac = off ? th().text_off : mix(mix(th().text_off, th().text_dim, 0.5f), th().accent, t);
+      dl->AddTriangleFilled(ImVec2(lx, cy), ImVec2(lx + aw, cy - aw * 0.75f), ImVec2(lx + aw, cy + aw * 0.75f), fade(ac));
+      dl->AddTriangleFilled(ImVec2(rx + aw, cy), ImVec2(rx, cy - aw * 0.75f), ImVec2(rx, cy + aw * 0.75f), fade(ac));
+      if (clicked && !off) {
+        float mx = io.MousePos.x;
+        if (mx >= lx - gap && mx <= lx + aw + gap) step = -1;
+        else if (mx >= rx - gap && mx <= rx + aw + gap) step = 1;
+      }
+      right = rx - gap;
+    }
+    float vx = right - vs.x;
+    ImU32 vcol = off ? th().text_off : pulse ? th().accent : changed ? th().text : th().text_dim;
+    dl->PushClipRect(ImVec2(p.x + w * 0.42f, p.y), ImVec2(right + 2.0f, q.y), true);
+    dl->AddText(changed && !off ? g_bold : g_font, fs, ImVec2(vx, ty), fade(vcol), value);
+    dl->PopClipRect();
+  }
+  ImGui::PopID();
+  return step;
+}
+
+static bool toggle(const char* label, bool* v, bool def, const char* desc) {
+  int s = base_row(label, *v ? "On" : "Off", *v != def, desc, false);
+  if (!s) return false;
+  bool nv = s == 2 ? !*v : (s > 0);
+  if (nv == *v) return false;
+  *v = nv;
+  return true;
+}
+
+static bool ini_toggle(const char* label, const char* key, int def, const char* desc) {
+  bool on = iv(key, def) != 0;
+  if (toggle(label, &on, def != 0, desc)) { seti(key, on ? 1 : 0); return true; }
+  return false;
+}
+
+static bool choice(const char* label, int* v, const char* const* names, int n, int def, const char* desc, bool wrap = true) {
+  if (n <= 0) return false;
+  int cur = (*v >= 0 && *v < n) ? *v : 0;
+  int s = base_row(label, names[cur], cur != def, desc, true);
+  if (!s) return false;
+  int nv = cur + (s == 2 ? 1 : s);
+  nv = wrap ? ((nv % n) + n) % n : std::clamp(nv, 0, n - 1);
+  if (nv == cur) return false;
+  *v = nv;
+  return true;
+}
+
+static bool ini_combo(const char* label, const char* key, const char* const* names, const char* const* values,
+                      int n, const char* def, const char* desc) {
+  const char* cur = ini_value(key, def); int sel = 0, def_i = 0;
+  for (int i = 0; i < n; i++) {
+    if (!strcmp(def, values[i])) def_i = i;
+    if (!strcmp(cur, values[i]) || (values[i][0] >= '0' && values[i][0] <= '9' && !strchr(values[i], ':') && atof(cur) == atof(values[i])))
+      sel = i;
+  }
+  if (choice(label, &sel, names, n, def_i, desc)) { ini_set_apply(key, values[sel]); return true; }
+  return false;
+}
+
+static bool integer(const char* label, int* v, int lo, int hi, int step, int def, const char* fmt, const char* desc) {
+  char buf[48]; snprintf(buf, sizeof buf, fmt, *v);
+  int s = base_row(label, buf, *v != def, desc, true);
+  if (!s) return false;
+  int nv = *v + (s == 2 ? step : s * step);
+  if (s == 2 && nv > hi) nv = lo;
+  nv = std::clamp(nv, lo, hi);
+  if (nv == *v) return false;
+  *v = nv;
+  return true;
+}
+
+static bool action(const char* label, const char* value, const char* desc, bool pulse = false, ImU32 label_col = 0) {
+  return base_row(label, value, false, desc, false, pulse, label_col) == 2;
+}
+
+/* Inline text input row matching the glass card aesthetic */
+static bool text(const char* label, char* buf, int size, const char* desc) {
+  int i = g_row++;
+  bool off = g_next_disabled; g_next_disabled = false;
+  ImVec2 p = ImGui::GetCursorScreenPos();
+  float w = ImGui::GetContentRegionAvail().x, h = g_fs_body * 2.15f;
+  if (i == g_sel && g_moved) {
+    float top = ImGui::GetWindowPos().y, bot = top + ImGui::GetWindowHeight();
+    if (p.y < top || p.y + h > bot) ImGui::SetScrollHereY(0.35f);
+  }
+  ImGui::PushID(i);
+  float iw = w * 0.44f;
+  bool clicked = ImGui::InvisibleButton("##trow", ImVec2(w - iw - 14.0f * g_k, h));
+  ImGuiID id = ImGui::GetItemID();
+  ImGuiIO& io = ImGui::GetIO();
+  bool hov = ImGui::IsItemHovered();
+  if (hov && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) g_sel = i;
+  if (clicked) g_sel = i;
+  bool foc = (i == g_sel);
+  if (foc && desc) g_desc_focus = desc;
+  if (hov && desc) g_desc_hover = desc;
+  if (g_desc_first.empty() && desc) g_desc_first = desc;
+
+  float t = eased(id + 1, (hov || foc) ? 1.0f : 0.0f, 22.0f);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  float r = 10.0f * g_k, pad = 18.0f * g_k;
+  ImVec2 q(p.x + w, p.y + h);
+  dl->AddRectFilled(p, q, fade(mix(IM_COL32(255, 255, 255, 8), IM_COL32(255, 255, 255, 22), t)), r);
+  dl->AddRect(p, q, fade(mix(IM_COL32(255, 255, 255, 18), th().accent, t * 0.78f)), r, 0, std::max(1.0f, g_k));
+  if (t > 0.02f && !off) {
+    float bh = h * (0.45f + 0.15f * t), by0 = p.y + (h - bh) * 0.5f;
+    dl->AddRectFilled(ImVec2(p.x, by0), ImVec2(p.x + 3.5f * g_k, by0 + bh), fade(th().accent, t), 2.0f * g_k);
+  }
+  dl->AddText(foc ? g_bold : g_font, g_fs_body, ImVec2(p.x + pad, p.y + (h - g_fs_body) * 0.5f), fade(th().text), label);
+
+  ImGui::SetCursorScreenPos(ImVec2(q.x - iw - 12.0f * g_k, p.y + (h - ImGui::GetFrameHeight()) * 0.5f));
+  if ((foc && g_nav.accept) || clicked) ImGui::SetKeyboardFocusHere();
+  ImGui::SetNextItemWidth(iw);
+  ImGui::PushStyleColor(ImGuiCol_Border, col4(foc ? th().accent : IM_COL32(255, 255, 255, 32)));
+  ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+  bool ch = ImGui::InputText("##txt", buf, (size_t)size);
+  if (ImGui::IsItemActivated()) g_sel = i;
+  if (ImGui::IsItemHovered() && desc) g_desc_hover = desc;
+  ImGui::PopStyleVar(); ImGui::PopStyleColor();
+  ImGui::SetCursorScreenPos(ImVec2(p.x, q.y));
+  ImGui::Dummy(ImVec2(0, 0));
+  ImGui::PopID();
+  return ch;
+}
+
+static void end(void) {
+  ImGui::PopStyleVar();
+  ImGui::EndChild();
+  std::string want = !g_desc_hover.empty() ? g_desc_hover
+                   : !g_desc_focus.empty() ? g_desc_focus
+                   : !g_desc_shown.empty() ? g_desc_shown
+                   : g_desc_first;
+  if (want != g_desc_shown) { g_desc_shown = want; g_desc_alpha = 0.0f; }
+  g_desc_alpha = approach(g_desc_alpha, 1.0f, 16.0f);
+
+  ImGui::SameLine(0, 0);
+  ImVec2 p = ImGui::GetCursorScreenPos(), avail = ImGui::GetContentRegionAvail();
+  float gap = 22.0f * g_k;
+  ImVec2 c0(p.x + gap, p.y), c1(p.x + avail.x, p.y + avail.y);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  dl->AddRectFilled(c0, c1, fade(th().card, 0.58f), 12.0f * g_k);
+  dl->AddRect(c0, c1, fade(IM_COL32(255, 255, 255, 20)), 12.0f * g_k, 0, std::max(1.0f, g_k));
+
+  ImGui::SetCursorScreenPos(c0);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f * g_k, 22.0f * g_k));
+  ImGui::BeginChild("##desc", ImVec2(c1.x - c0.x, c1.y - c0.y), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoNav);
+  ImGui::PopStyleVar();
+
+  ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (1.0f - smoothstep(g_desc_alpha)) * 6.0f * g_k);
+  ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * g_desc_alpha);
+  ImGui::PushFont(g_font, g_fs_body * 1.02f);
+  ImGui::PushStyleColor(ImGuiCol_Text, col4(th().text_dim));
+  ImGui::PushTextWrapPos(0.0f);
+  ImGui::TextUnformatted(g_desc_shown.c_str());
+  ImGui::PopTextWrapPos();
+  ImGui::PopStyleColor();
+  ImGui::PopFont();
+  ImGui::PopStyleVar();
+
+  if (!g_note.empty()) {
+    ImGui::Dummy(ImVec2(0, 16.0f * g_k));
+    ImVec2 lp = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddLine(lp, ImVec2(lp.x + ImGui::GetContentRegionAvail().x, lp.y),
+                                        fade(IM_COL32(255, 255, 255, 18)), std::max(1.0f, g_k));
+    ImGui::Dummy(ImVec2(0, 12.0f * g_k));
+    ImGui::PushFont(g_font, g_fs_body * 0.92f);
+    ImGui::PushStyleColor(ImGuiCol_Text, col4(th().accent));
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(g_note.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+  }
+  ImGui::EndChild();
+  ImGui::PopID();
+}
+
+}  // namespace rows
+
+/* ---------------------------------------------------------------- tabs */
+static const char* const RESTART_NOTE = "Applies the next time the game starts.";
+
+static void tab_video(void) {
+  rows::begin("##video");
+  rows::section("Display");
+  bool fs = backend_is_fullscreen() != 0;
+  if (rows::toggle("Fullscreen", &fs, true, "Fill the whole screen. F11 or Alt+Enter also toggles it.")) {
+    backend_request_fullscreen(fs ? 1 : 0);
+    seti("fullscreen", fs ? 1 : 0);
+  }
+  if (!backend_can_topmost()) rows::disable_next();
+  rows::ini_toggle("Always on top", "always_on_top", 0, "Keep the game window above other windows (Windows only).");
+  {
+    static const char* const dn[] = {"TV mode (1080p)", "Handheld mode (720p)"};
+    static const char* const dv[] = {"1", "0"};
+    if (rows::ini_combo("Console mode", "docked", dn, dv, 2, "1",
+                        "TV mode renders at 1080p; handheld mode renders at 720p for lighter GPU load. Applies on next launch."))
+      notify(RESTART_NOTE);
+  }
+  {
+    static const char* const arn[] = {"16:9 (console)", "16:10", "21:9", "32:9", "Window's shape"};
+    static const char* const arv[] = {"16:9", "16:10", "21:9", "32:9", "window"};
+    const char* cur = ini_value("aspect_ratio", "16:9"); int sel = 0;
+    for (int i = 0; i < 5; i++) if (!strcmp(cur, arv[i])) sel = i;
+    if (rows::choice("Aspect ratio", &sel, arn, 5, 0,
+                     "21:9 and 32:9 widen the camera on ultrawide displays; Window's shape fills the window. Applies live."))
+      ini_set_apply("aspect_ratio", arv[sel]);
+    rows::indent(1);
+    if (sel == 0) rows::disable_next();
+    rows::ini_toggle("Widescreen HUD", "wide_hud", 1,
+                     "On keeps the HUD and menus centred at 16:9 proportions. Off stretches them to the edges.");
+    rows::indent(-1);
+  }
+
+  rows::section("Image");
+  {
+    struct GfxPreset { const char* res; int dyn; const char* af; int shadows; };
+    static const GfxPreset kPresets[4] = {
+      {"0.75", 1, "2",  0},  /* Low */
+      {"1",    0, "8",  1},  /* Balanced */
+      {"1.5",  0, "16", 1},  /* High */
+      {"2",    0, "16", 1},  /* Ultra (4K) */
+    };
+    static const char* const pn[] = {"Low (Performance)", "Balanced (1080p)", "High (1620p)", "Ultra (4K)", "Custom"};
+    float cur_r = fv("resolution", 1.0f); int cur_dyn = iv("dynamic_resolution", 0), cur_af = iv("anisotropic_filtering", 0), cur_sh = iv("shadows", 1);
+    int preset = 4;
+    for (int i = 0; i < 4; i++) {
+      if (fabsf(cur_r - (float)atof(kPresets[i].res)) < 0.01f && cur_dyn == kPresets[i].dyn &&
+          cur_af == atoi(kPresets[i].af) && cur_sh == kPresets[i].shadows) { preset = i; break; }
+    }
+    int chosen = preset;
+    if (rows::choice("Graphics preset", &chosen, pn, preset == 4 ? 5 : 4, 1,
+                     "One-click quality profiles combining resolution, dynamic scaling, anisotropic filtering, and shadows. Applies live.")) {
+      if (chosen >= 0 && chosen < 4) {
+        ini_set_apply("resolution", kPresets[chosen].res);
+        seti("dynamic_resolution", kPresets[chosen].dyn);
+        ini_set_apply("anisotropic_filtering", kPresets[chosen].af);
+        seti("shadows", kPresets[chosen].shadows);
+        notify("Graphics preset applied.");
+      }
+    }
+  }
+  {
+    static const char* const rn[] = {"25%", "50%", "75%", "100% (native)", "125%", "150%", "200% (4K)", "250%", "300%", "400%"};
+    static const char* const rv[] = {"0.25", "0.5", "0.75", "1", "1.25", "1.5", "2", "2.5", "3", "4"};
+    rows::ini_combo("Internal resolution", "resolution", rn, rv, 10, "1",
+                    "3D render scale relative to console resolution (1080p x 200% = 4K). Applies immediately.");
+  }
+  bool dyn = iv("dynamic_resolution", 0) != 0;
+  if (rows::toggle("Dynamic resolution", &dyn, false,
+                   "Automatically lowers internal resolution under heavy load to maintain 60 FPS."))
+    seti("dynamic_resolution", dyn ? 1 : 0);
+  rows::indent(1);
+  if (!dyn) rows::disable_next();
+  {
+    int m = (int)(fv("dynamic_resolution_min", 0.6f) * 100.0f + 0.5f);
+    if (rows::integer("Minimum resolution", &m, 25, 100, 5, 60, "%d%%",
+                      "Lowest render scale dynamic resolution is allowed to drop to."))
+      setf("dynamic_resolution_min", m / 100.0f);
+  }
+  rows::indent(-1);
+  {
+    static const char* const an[] = {"Game default", "2x", "4x", "8x", "16x"};
+    static const char* const av[] = {"0", "2", "4", "8", "16"};
+    rows::ini_combo("Anisotropic filtering", "anisotropic_filtering", an, av, 5, "0",
+                    "Keeps floors, paths, and boards sharp at oblique angles. 16x has negligible cost on desktop GPUs.");
+  }
+  rows::ini_toggle("Shadows", "shadows", 1, "Disabling shadow maps improves performance on integrated or low-end GPUs.");
+
+  rows::section("Loading");
+  if (rows::ini_toggle("Disk texture cache", "texture_cache", 1,
+                       "Saves converted ASTC textures to disk so repeated loads are much faster. Applies on next launch."))
+    notify(RESTART_NOTE);
+  rows::ini_toggle("Background shader compile", "shader_thread", 1,
+                   "Compiles shaders off the render thread to reduce hitches when new effects appear.");
+
+  rows::section("Frame pacing");
+  {
+    static const char* const fn[] = {"60 fps (console)", "30 fps", "90 fps", "120 fps", "Unlimited"};
+    static const char* const fvv[] = {"60", "30", "90", "120", "0"};
+    rows::ini_combo("FPS limit", "fps_limit", fn, fvv, 5, "60",
+                    "60 matches console pacing. 30 renders every other frame at normal game speed.");
+  }
+  {
+    static const char* const lfn[] = {"Off", "Up to 60 (smooth dips)", "120 (x2 smoother)"};
+    int sel = !strcmp(ini_value("lsfg", "1"), "0") ? 0 : atoi(ini_value("lsfg_target", "60")) >= 120 ? 2 : 1;
+    if (rows::choice("Frame generation", &sel, lfn, 3, 1,
+                     "Inserts generated frames using your own Lossless.dll while keeping gameplay at 60 Hz. Automatically pauses in online play.")) {
+      ini_set_apply("lsfg", sel ? "1" : "0");
+      if (sel) { ini_set_apply("lsfg_target", sel == 2 ? "120" : "60"); ini_set_apply("lsfg_multiplier", "2"); }
+    }
+  }
+  rows::ini_toggle("Force V-Sync", "forced_vsync", 0, "Prevents screen tearing; may reduce FPS on weaker GPUs.");
+
+  rows::section("Reset");
+  if (rows::action("Reset Video settings", "", "Restores Video options to their defaults.")) {
+    seti("docked", 1); ini_set_apply("aspect_ratio", "16:9"); seti("wide_hud", 1);
+    ini_set_apply("resolution", "1"); seti("dynamic_resolution", 0); setf("dynamic_resolution_min", 0.6f);
+    ini_set_apply("anisotropic_filtering", "0"); seti("shadows", 1); seti("texture_cache", 1);
+    seti("shader_thread", 1); ini_set_apply("fps_limit", "60"); seti("forced_vsync", 0);
+    seti("always_on_top", 0); ini_set_apply("lsfg", "1"); ini_set_apply("lsfg_target", "60");
+    notify("Video settings reset.");
+  }
+
+  float vm = 0; int sw = 0, sh = 0; gpu_gl_res_info(&vm, &sw, &sh);
+  if (sw > 0 && sh > 0) {
+    float f = fv("resolution", 1.0f);
+    char note[160];
+    snprintf(note, sizeof note, "Rendering 3D scene at %d x %d%s", (int)(sw * f + 0.5f), (int)(sh * f + 0.5f),
+             vm > 1.0f && f > vm + 0.01f ? " (capped by free VRAM)" : "");
+    rows::page_note(note);
+  }
+  rows::end();
+}
+
+static void tab_audio(void) {
+  rows::begin("##audio");
+  rows::section("Audio");
+  int vol = iv("volume", 100);
+  if (rows::integer("Game volume", &vol, 0, 100, 5, 100, "%d%%", "Master volume for all game audio. Applies immediately."))
+    seti("volume", vol);
+  rows::ini_toggle("Mute audio", "mute", 0, "Silences the game without changing your volume level.");
+  rows::ini_toggle("Smooth audio slowdown", "audio_slowdown", 1,
+                   "When the PC cannot maintain 60 FPS, smoothly stretches audio instead of crackling or dropping samples.");
+
+  rows::section("Reset");
+  if (rows::action("Reset Audio settings", "", "Restores Audio options to their defaults.")) {
+    seti("volume", 100); seti("mute", 0); seti("audio_slowdown", 1);
+    notify("Audio settings reset.");
+  }
+  rows::end();
+}
+
 static const struct { int kind; const char* label; int dir; const char* name; } KEYS[] = {
   {0, "A", -1, "A"}, {0, "B", -1, "B"}, {0, "X", -1, "X"}, {0, "Y", -1, "Y"}, {1, "L", -1, "L"}, {1, "R", -1, "R"},
   {1, "ZL", -1, "ZL"}, {1, "ZR", -1, "ZR"}, {2, "+", -1, "+ (Plus)"}, {2, "-", -1, "- (Minus)"},
@@ -590,189 +1091,454 @@ static const struct { int kind; const char* label; int dir; const char* name; } 
   {4, "L", 0, "Left stick up"}, {4, "L", 1, "Left stick down"}, {4, "L", 2, "Left stick left"}, {4, "L", 3, "Left stick right"},
   {4, "R", 0, "Right stick up"}, {4, "R", 1, "Right stick down"}, {4, "R", 2, "Right stick left"}, {4, "R", 3, "Right stick right"},
   {4, "L", -1, "Left stick click"}, {4, "R", -1, "Right stick click"}};
-static int g_test_pad;   /* SWR_MENU_PAD=<kind> (tests): draw the menu as if that controller were in use */
-static int pad_kind(void) { return g_test_pad ? g_test_pad : backend_pad_kind(); }
-static float g_capture_left;   /* seconds before a key change gives up (every controller button can be the answer, so B can't cancel) */
 
-/* a table: the Switch button, the keyboard key(s) and the controller button that press it. A row (A, Enter or a click)
-   waits for the next key or controller button and binds it */
 static void tab_controls(void) {
-  float s = g_scale;
+  rows::begin("##controls", 0.64f);
   int kind = pad_kind();
-  static const char* const pn[] = {"By label (Xbox A = Switch A)", "By position (like a Switch)"};
-  int lay = iv("pad_buttons", 0) == 1;
-  if (choice_row("Face button layout", pn, 2, &lay, "The controller's default A, B, X and Y. By position: the right button is A, like on a Switch. Changing it resets the controller buttons below.")) {
-    seti("pad_buttons", lay); padbind_reset();
+  rows::section("Controller");
+  static const char* const pn[] = {"By label (Xbox / PS)", "By position (Nintendo)"};
+  int lay = iv("pad_buttons", 0) == 1 ? 1 : 0;
+  if (rows::choice("Face button layout", &lay, pn, 2, 0,
+                   "By label maps Xbox A / PS Cross to Switch A. By position uses Nintendo's physical layout (right = A, bottom = B). Changing this resets controller bindings.")) {
+    seti("pad_buttons", lay); padbind_reset(); notify("Button layout updated.");
   }
-  ImGui::Dummy(ImVec2(0, 8 * s));
-  float w = ImGui::GetContentRegionAvail().x, ox = ImGui::GetCursorScreenPos().x, c1 = ox + w * 0.36f, c2 = ox + w * 0.64f;
-  { /* column headers */
-    static const char* const kn[] = {"Controller (none connected)", "Xbox controller", "PlayStation 4 controller", "PlayStation 5 controller", "Switch controller"};
-    ImVec2 p = ImGui::GetCursorScreenPos(); ImDrawList* d = ImGui::GetWindowDrawList();
-    d->AddText(g_bold, ImGui::GetFontSize(), ImVec2(ox + 20 * s, p.y), C_MUTED, "Switch button");
-    d->AddText(g_bold, ImGui::GetFontSize(), ImVec2(c1, p.y), C_MUTED, "Keyboard");
-    d->AddText(g_bold, ImGui::GetFontSize(), ImVec2(c2, p.y), C_MUTED, kn[kind >= 0 && kind <= 4 ? kind : 1]);
-    ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() + 6 * s));
+  rows::ini_toggle("Local multiplayer", "multi_controller", 1,
+                   "On assigns each connected controller to its own player (1-8). Off routes every controller to Player 1.");
+  bool joycon = hid_get_single() != 0;
+  if (rows::toggle("Single Joy-Con mode (motion)", &joycon, false,
+                   "Required for motion minigames. Right stick (or IJKL) tilts; RS click (or O) shakes. F9 also toggles it.")) {
+    hid_set_single(joycon ? 1 : 0);
+    seti("single_joycon", joycon ? 1 : 0);
   }
-  int n = keybind_count(); if (n > (int)(sizeof KEYS / sizeof KEYS[0])) n = (int)(sizeof KEYS / sizeof KEYS[0]);
+
+  static const char* const kn[] = {"Controller (none)", "Xbox", "PlayStation 4", "PlayStation 5", "Switch"};
+  rows::section("Button bindings");
+  {
+    float w = ImGui::GetContentRegionAvail().x;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float fs = g_fs_body * 0.80f;
+    dl->AddText(g_bold, fs, ImVec2(p.x + 14.0f * g_k, p.y), fade(th().text_off), "Switch");
+    dl->AddText(g_bold, fs, ImVec2(p.x + w * 0.40f, p.y), fade(th().text_off), "Keyboard");
+    dl->AddText(g_bold, fs, ImVec2(p.x + w * 0.67f, p.y), fade(th().text_off), kn[kind >= 0 && kind <= 4 ? kind : 1]);
+    ImGui::Dummy(ImVec2(0, fs + 4.0f * g_k));
+  }
+
+  int n = keybind_count();
+  if (n > (int)(sizeof KEYS / sizeof KEYS[0])) n = (int)(sizeof KEYS / sizeof KEYS[0]);
   for (int i = 0; i < n; i++) {
     int line = pad_line(i);
-    Row r = row("", line >= 0 ? "A, Enter or a click: then press the new key or controller button. Esc cancels."
-                              : "A, Enter or a click: then press the new key. A controller's sticks always work as sticks. Esc cancels.");
-    if (r.pressed || (r.focus && g_nav.accept)) g_capture = g_capture == i ? -1 : i;
-    ImDrawList* d = ImGui::GetWindowDrawList();
-    ImVec2 back = ImGui::GetCursorScreenPos();
-    float gh = g_rowh * 0.62f, ty = r.a.y + (g_rowh - ImGui::GetFontSize()) * 0.5f, gy = r.a.y + (g_rowh - gh) * 0.5f;
-    ImFont* f = r.focus ? g_bold : g_font; ImU32 tc = r.focus ? C_TEXT : C_LABEL;
-    ImGui::SetCursorScreenPos(ImVec2(r.a.x + 20 * s, gy)); glyph(KEYS[i].kind, KEYS[i].label, KEYS[i].dir, gh);
-    d->AddText(f, ImGui::GetFontSize(), ImVec2(r.a.x + 20 * s + gh * 1.75f, ty), tc, KEYS[i].name);
+    int idx = g_row++;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x, h = g_fs_body * 2.0f;
+    if (idx == g_sel && g_moved) {
+      float top = ImGui::GetWindowPos().y, bot = top + ImGui::GetWindowHeight();
+      if (p.y < top || p.y + h > bot) ImGui::SetScrollHereY(0.35f);
+    }
+    ImGui::PushID(idx);
+    bool clicked = ImGui::InvisibleButton("##bind", ImVec2(w, h));
+    ImGuiID id = ImGui::GetItemID();
+    ImGuiIO& io = ImGui::GetIO();
+    bool hov = ImGui::IsItemHovered();
+    if (hov && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) g_sel = idx;
+    if (clicked) g_sel = idx;
+    bool foc = (idx == g_sel);
+    const char* desc = line >= 0 ? "Select and press any keyboard key or controller button to rebind. Esc cancels."
+                                 : "Select and press any keyboard key to rebind. Analog sticks on controllers always work natively.";
+    if (foc) rows::g_desc_focus = desc;
+    if (hov) rows::g_desc_hover = desc;
+    if (clicked || (foc && g_nav.accept)) g_capture = (g_capture == i) ? -1 : i;
+
+    float t = eased(id + 1, (hov || foc) ? 1.0f : 0.0f, 22.0f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float r = 10.0f * g_k;
+    ImVec2 q(p.x + w, p.y + h);
+    dl->AddRectFilled(p, q, fade(mix(IM_COL32(255, 255, 255, 8), IM_COL32(255, 255, 255, 22), t)), r);
+    dl->AddRect(p, q, fade(mix(IM_COL32(255, 255, 255, 16), th().accent, t * 0.78f)), r, 0, std::max(1.0f, g_k));
+    if (t > 0.02f) {
+      float bh = h * (0.45f + 0.15f * t), by0 = p.y + (h - bh) * 0.5f;
+      dl->AddRectFilled(ImVec2(p.x, by0), ImVec2(p.x + 3.5f * g_k, by0 + bh), fade(th().accent, t), 2.0f * g_k);
+    }
     if (g_capture == i) {
-      char t[96]; snprintf(t, sizeof t, "%s  (%d)", line >= 0 ? "Press a key or a controller button..." : "Press a key...", (int)g_capture_left + 1);
-      d->AddText(g_bold, ImGui::GetFontSize(), ImVec2(c1, ty), C_ACCENT, t);
+      float a = 0.18f + 0.14f * sinf((float)g_clock_s * 6.0f);
+      dl->AddRectFilled(p, q, fade(th().accent, a), r);
+    }
+
+    ImVec2 back = ImGui::GetCursorScreenPos();
+    float gh = h * 0.62f, gy = p.y + (h - gh) * 0.5f, ty = p.y + (h - g_fs_body) * 0.5f;
+    float c1 = p.x + w * 0.40f, c2 = p.x + w * 0.67f;
+    ImGui::SetCursorScreenPos(ImVec2(p.x + 14.0f * g_k, gy));
+    glyph(KEYS[i].kind, KEYS[i].label, KEYS[i].dir, gh);
+    dl->AddText(foc ? g_bold : g_font, g_fs_body * 0.94f, ImVec2(p.x + 14.0f * g_k + gh * 1.65f, ty),
+                fade(foc ? th().text : th().text_dim), KEYS[i].name);
+
+    if (g_capture == i) {
+      char buf[96];
+      snprintf(buf, sizeof buf, "%s (%d)", line >= 0 ? "Press a key or pad button..." : "Press a key...", (int)g_capture_left + 1);
+      dl->AddText(g_bold, g_fs_body * 0.92f, ImVec2(c1, ty), fade(th().accent), buf);
     } else {
-      /* the keys, each as a keycap */
       const char* k = keybind_get(i); char keys[64]; snprintf(keys, sizeof keys, "%s", k);
-      float x = c1, kh = gh;
-      d->PushClipRect(ImVec2(c1, r.a.y), ImVec2(c2 - 12 * s, r.b.y), true);
-      if (!*keys) d->AddText(ImVec2(x, ty), C_MUTED, "(none)");
+      float x = c1;
+      dl->PushClipRect(ImVec2(c1, p.y), ImVec2(c2 - 10.0f * g_k, q.y), true);
+      if (!*keys) dl->AddText(g_font, g_fs_body * 0.9f, ImVec2(x, ty), fade(th().text_off), "(none)");
       for (char* st = keys; *st;) {
         char* e = strchr(st, ','); size_t l = e ? (size_t)(e - st) : strlen(st);
         char one[24]; snprintf(one, sizeof one, "%.*s", (int)l, st); char* o = one; while (*o == ' ') o++;
-        if (*o) { ImGui::SetCursorScreenPos(ImVec2(x, gy)); glyph(5, o, -1, kh); x = ImGui::GetItemRectMax().x + 8 * s; }
+        if (*o) { ImGui::SetCursorScreenPos(ImVec2(x, gy)); glyph(5, o, -1, gh); x = ImGui::GetItemRectMax().x + 6.0f * g_k; }
         if (!e) break; st = e + 1;
       }
-      d->PopClipRect();
-      /* the controller button */
+      dl->PopClipRect();
+
+      dl->PushClipRect(ImVec2(c2, p.y), ImVec2(q.x - 10.0f * g_k, q.y), true);
       ImGui::SetCursorScreenPos(ImVec2(c2, gy));
-      if (line >= 0) { int src = padbind_src(line); pad_glyph(src, kind, gh); d->AddText(f, ImGui::GetFontSize(), ImVec2(ImGui::GetItemRectMax().x + 10 * s, ty), tc, pad_label(src, kind)); }
-      else { glyph(4, i < 18 ? "L" : "R", -1, gh); d->AddText(f, ImGui::GetFontSize(), ImVec2(ImGui::GetItemRectMax().x + 10 * s, ty), C_MUTED, i < 18 ? "Left stick" : "Right stick"); }
+      if (line >= 0) {
+        int src = padbind_src(line); pad_glyph(src, kind, gh);
+        dl->AddText(g_font, g_fs_body * 0.90f, ImVec2(ImGui::GetItemRectMax().x + 8.0f * g_k, ty), fade(th().text), pad_label(src, kind));
+      } else {
+        glyph(4, i < 18 ? "L" : "R", -1, gh);
+        dl->AddText(g_font, g_fs_body * 0.88f, ImVec2(ImGui::GetItemRectMax().x + 8.0f * g_k, ty), fade(th().text_off),
+                    i < 18 ? "Left stick" : "Right stick");
+      }
+      dl->PopClipRect();
     }
     ImGui::SetCursorScreenPos(back);
-    row_end();
+    ImGui::PopID();
   }
-  if (button_row("Reset keys and controller buttons", "Keyboard: arrows = D-pad, X/Space = A, Z = B, C = X, V = Y, Q = L, E = R, Enter = +, Backspace = -. "
-                                                      "Controller: every button as its name or position says.")) { keybind_reset(); padbind_reset(); g_capture = -1; }
+  if (rows::action("Reset keys and controller buttons", "",
+                   "Restores default keyboard and controller bindings for the selected button layout.")) {
+    keybind_reset(); padbind_reset(); g_capture = -1; notify("Controls reset.");
+  }
+
 #ifdef _WIN32
-  section("Mouse");
-  toggle("Mouse moves the right stick", "mouse_right_stick", 0, "The mouse turns the camera while the game window has the focus. The I J K L keys work either way.");
-  static const char* const mi[] = {"Normal", "Left / right inverted", "Up / down inverted", "Both inverted"};
-  int inv = iv("mouse_invert", 0) & 3;
-  if (choice_row("Mouse direction", mi, 4, &inv, "Turns the mouse direction around on the right stick.")) seti("mouse_invert", inv);
-  int sens = (int)(fv("mouse_sensitivity", 1) * 100 + 0.5f);
-  if (slider_row("Mouse sensitivity", &sens, 10, 500, 10, "%d%%", "How fast the mouse moves the right stick. 100% is the default.")) setf("mouse_sensitivity", sens / 100.0f);
-#endif
-  section("Shortcuts");
-  info(C_MUTED, "Esc opens this menu (controller: View + Menu, or Share + Options). Pick a row, then press the new key: F1-F12, Insert, Delete, Home, End, Page Up/Down, Pause.");
-  for (int a = 0; a < HOTKEY_N; a++) {
-    int idx = HOTKEY_ROW + a; const char* k = hotkey_name(hotkey_vk(a));
-    char v[64]; if (g_capture == idx) snprintf(v, sizeof v, "Press a key...  (%d)", (int)g_capture_left + 1); else snprintf(v, sizeof v, "%s", k ? k : "(none)");
-    if (button_row(hotkey_label(a), a == 3 ? "Starts or stops a video recording (Windows only). The game stays at 1x while recording." : "A, Enter or a click: then press the new key. Esc cancels.", v, g_capture == idx ? C_ACCENT : 0))
-      g_capture = g_capture == idx ? -1 : idx;
+  rows::section("Mouse");
+  bool mrs = iv("mouse_right_stick", 0) != 0;
+  if (rows::toggle("Mouse moves right stick", &mrs, false,
+                   "Uses the mouse to turn the camera while focused. IJKL still works either way."))
+    seti("mouse_right_stick", mrs ? 1 : 0);
+  {
+    static const char* const mi[] = {"Normal", "Invert X", "Invert Y", "Invert both"};
+    int inv = iv("mouse_invert", 0) & 3;
+    if (!mrs) rows::disable_next();
+    if (rows::choice("Mouse direction", &inv, mi, 4, 0, "Inverts horizontal or vertical mouse camera movement."))
+      seti("mouse_invert", inv);
+    int sens = (int)(fv("mouse_sensitivity", 1.0f) * 100.0f + 0.5f);
+    if (!mrs) rows::disable_next();
+    if (rows::integer("Mouse sensitivity", &sens, 10, 500, 10, 100, "%d%%", "Mouse speed on the right stick."))
+      setf("mouse_sensitivity", sens / 100.0f);
   }
-  if (button_row("Reset shortcuts", "F3 screenshot, F4 FPS limit, F5 trace, F6 record, F7 full resolution capture, F8 fast-forward, F9 one Joy-Con, F10 normal speed, F11 fullscreen.")) { hotkey_reset(); g_capture = -1; }
+#endif
+
+  rows::section("Shortcuts");
+  for (int a = 0; a < HOTKEY_N; a++) {
+    int idx = HOTKEY_ROW + a;
+    const char* k = hotkey_name(hotkey_vk(a));
+    char v[64];
+    if (g_capture == idx) snprintf(v, sizeof v, "Press a key... (%d)", (int)g_capture_left + 1);
+    else snprintf(v, sizeof v, "%s", k ? k : "(none)");
+    const char* desc = a == 0 ? "Opens and closes this Quick Settings menu (default: F1). Press F1-F12, Insert, Delete, Home, End, PageUp/Down, Pause, or ScrollLock."
+                              : "Select, then press F1-F12, Insert, Delete, Home, End, PageUp/Down, Pause, or ScrollLock. Esc cancels.";
+    if (rows::action(hotkey_label(a), v, desc, g_capture == idx))
+      g_capture = (g_capture == idx) ? -1 : idx;
+  }
+  if (rows::action("Reset shortcuts", "", "Restores F1 menu, F3 screenshot, F4 FPS limit, F5 trace, F6 record, F7 capture, F8 fast-forward, F9 Joy-Con, F10 normal speed, F11 fullscreen.")) {
+    hotkey_reset(); g_capture = -1; notify("Shortcuts reset.");
+  }
+
+  rows::page_note(lay ? "Nintendo layout: A right (Xbox B / PS Circle), B bottom (Xbox A / PS Cross)."
+                      : "Xbox / PS layout: A bottom (Xbox A / PS Cross), B right (Xbox B / PS Circle).");
+  rows::end();
 }
 
-static void tab_network(void) {
-  info(C_MUTED, "Play with friends over ZeroTier, Hamachi, Radmin VPN, Tailscale or the same home network: one PC hosts and the "
-                "others join it. In the game: Mario Party > Online.");
-  if (toggle("Online", "online", 0, "Turning it on applies right away. Turning it off applies when the game restarts.")) online_on();
+static void tab_online(void) {
+  rows::begin("##online");
+  rows::section("Online play");
+  bool on = iv("online", 0) != 0;
+  if (rows::toggle("Online", &on, false,
+                   "Play with friends over ZeroTier, Hamachi, Radmin VPN, Tailscale, or LAN (no central server). Turning it on applies live; turning it off applies on restart.")) {
+    seti("online", on ? 1 : 0);
+    if (on) online_on(); else notify("Online turns off after restarting the game.");
+  }
   static char host[64], nick[32]; static int role = -1;
-  if (role < 0) { snprintf(host, sizeof host, "%s", ini_value("online_host", "")); role = !strcmp(host, "auto") ? 2 : *host ? 1 : 0;
-                  if (role == 2) *host = 0;
-                  snprintf(nick, sizeof nick, "%s", ini_value("nickname", "Player")); }
-  section("Players on the network");
-  { static char pn[16][32], pip[16][20]; static int ph[16]; static unsigned short pp[16];
+  if (role < 0) {
+    snprintf(host, sizeof host, "%s", ini_value("online_host", ""));
+    role = !strcmp(host, "auto") ? 2 : *host ? 1 : 0;
+    if (role == 2) *host = 0;
+    snprintf(nick, sizeof nick, "%s", ini_value("nickname", "Player"));
+  }
+
+  rows::section("Players on the network");
+  {
+    static char pn[16][32], pip[16][20]; static int ph[16]; static unsigned short pp[16];
     int np = lan_lobby_list(pn, pip, ph, pp, 16);
-    if (!iv("online", 0)) info(C_MUTED, "Turn online on to see who is on the network.");
-    else if (!np) info(C_MUTED, "Nobody else has the game open on the network yet.");
+    if (!on) rows::info_line(th().text_off, "Turn Online on to discover players on your network.");
+    else if (!np) rows::info_line(th().text_off, "No other OpenJamboree players seen on the network yet.");
     for (int i = 0; i < np; i++) {
-      /* host state: 1 hosts, 2 is on Automatic and hasn't decided yet (no server up), 0 waits */
-      char l[96], v[64]; snprintf(l, sizeof l, "%s %s", ph[i] == 1 ? "Join" : "", pn[i]);
-      snprintf(v, sizeof v, "%s  %s", ph[i] == 1 ? "hosting" : ph[i] == 2 ? "deciding (Automatic)" : "waiting", pip[i]);
-      if (ph[i] == 1) { if (button_row(l, "Join this player's game.", v)) { snprintf(host, sizeof host, "%s", pip[i]); role = 1; ini_set_apply("online_host", host); seti("online_port", pp[i]); } }
-      else info(C_LABEL, "%s   %s", pn[i], v);
+      char l[96], v[64];
+      snprintf(l, sizeof l, "%s%s", ph[i] == 1 ? "Join " : "", pn[i]);
+      snprintf(v, sizeof v, "%s  %s", ph[i] == 1 ? "hosting" : ph[i] == 2 ? "deciding" : "waiting", pip[i]);
+      if (ph[i] == 1) {
+        if (rows::action(l, v, "Connect to this player's host directly.")) {
+          snprintf(host, sizeof host, "%s", pip[i]); role = 1;
+          ini_set_apply("online_host", host); seti("online_port", pp[i]);
+          notify("Host selected.");
+        }
+      } else {
+        rows::disable_next();
+        rows::action(pn[i], v, "Another player currently on your network.");
+      }
     }
   }
-  section("Connection");
-  static const char* const rn[] = {"Automatic", "I host", "Join by IP"};
-  static const int rv[] = {2, 0, 1};
-  int rs = role == 2 ? 0 : role == 0 ? 1 : 2;
-  if (choice_row("Who hosts", rn, 3, &rs,
-                 "Automatic joins whoever already hosts on this network; if nobody does, the games pick one by themselves. With everyone on Automatic, just turn online on.")) {
-    role = rv[rs];
-    if (role == 2) { ini_set_apply("online_host", "auto"); lan_reach_check(); }
-    else if (role == 0) { ini_set_apply("online_host", ""); if (iv("online", 0)) online_server_start(); }
-    else ini_set_apply("online_host", host);
+
+  rows::section("Connection");
+  {
+    static const char* const rn[] = {"Automatic", "I host", "Join by IP"};
+    static const int rv[] = {2, 0, 1};
+    int rs = role == 2 ? 0 : role == 0 ? 1 : 2;
+    if (rows::choice("Who hosts", &rs, rn, 3, 0,
+                     "Automatic joins an active host or elects one automatically among peers. Choose 'I host' or 'Join by IP' to override.")) {
+      role = rv[rs];
+      if (role == 2) { ini_set_apply("online_host", "auto"); lan_reach_check(); }
+      else if (role == 0) { ini_set_apply("online_host", ""); if (on) online_server_start(); }
+      else ini_set_apply("online_host", host);
+    }
+    if (role == 1 && rows::text("Host IP", host, sizeof host, "The host's private IP on ZeroTier, Hamachi, Radmin, Tailscale, or LAN."))
+      ini_set_apply("online_host", host);
+    if (rows::text("Nickname", nick, sizeof nick, "Display name shown to other players in the network list."))
+      ini_set_apply("nickname", *nick ? nick : "Player");
   }
-  if (role == 1 && text_row("Host IP", host, sizeof host, "The host's IP on the virtual network (ZeroTier, Hamachi...).")) ini_set_apply("online_host", host);
-  if (text_row("Nickname", nick, sizeof nick, "Your name in the game.")) ini_set_apply("nickname", *nick ? nick : "Player");
-  section("Network adapter");
+
+  rows::section("Network adapter");
   static char labels[16][128], ips[16][20]; static int n = -1;
   if (n < 0) n = lan_menu_ifaces(labels, ips, 16);
   const char* names[17]; names[0] = "Automatic"; for (int i = 0; i < n; i++) names[i + 1] = labels[i];
   const char* cur = ini_value("lan_interface", ""); int sel = 0;
   for (int i = 0; i < n; i++) if (*cur && !strcmp(cur, ips[i])) sel = i + 1;
-  if (choice_row("Adapter", names, n + 1, &sel,
-                 "With a host or friend IP, Automatic follows its route. Otherwise it prefers a virtual LAN, then the default network. Pick an adapter to override."))
+  if (rows::choice("Adapter", &sel, names, n + 1, 0,
+                   "Automatic follows the route to your host/friend or prefers virtual LAN adapters. Pick one to override."))
     ini_set_apply("lan_interface", sel ? ips[sel - 1] : "");
-  if (button_row("Look for adapters again", "Use it after starting ZeroTier, Hamachi or another VPN.")) n = lan_menu_ifaces(labels, ips, 16);
-  unsigned ip = lan_ip();
-  info(C_MUTED, "In use: %s %s  %u.%u.%u.%u", lan_if_kind_name(), lan_if_name(), ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
-  if (lan_off_host_net())
-    info(C_WARN, "The host is outside this adapter's subnet. If joining fails, check that the host can reach this PC's advertised address, "
-                 "especially in a VM or container.");
+  if (rows::action("Rescan adapters", "", "Refresh the list after starting ZeroTier, Hamachi, Tailscale, or another VPN.")) {
+    n = lan_menu_ifaces(labels, ips, 16); notify("Network adapters refreshed.");
+  }
   static char peers[256]; static int peers_init;
   if (!peers_init) { snprintf(peers, sizeof peers, "%s", ini_value("lan_peers", "")); peers_init = 1; }
-  if (text_row("Friends' IPs (optional)", peers, sizeof peers,
-               "Comma separated. Only needed on networks without broadcast (Tailscale, WireGuard); applies when the game restarts.")) ini_set_apply("lan_peers", peers);
-  if (lan_if_nobc() && !*peers) info(C_WARN, "This network doesn't carry broadcast: put a friend's IP above (one side is enough).");
-  section("Status");
-  bool on = iv("online", 0) != 0;
-  info(on ? C_OK : C_DANGER, on ? "Online is on" : "Online is off");
-  if (role == 2 && lan_auto_hosting()) info(C_OK, "Automatic: nobody was hosting on this network, so this game hosts");
+  if (rows::text("Friends' IPs", peers, sizeof peers,
+                 "Optional comma-separated peer IPs for non-broadcast VPNs (Tailscale, WireGuard). Applies on restart."))
+    ini_set_apply("lan_peers", peers);
+
+  rows::section("Diagnostics");
+  unsigned ip = lan_ip();
+  char note[512]; int nlen = 0;
+  nlen += snprintf(note + nlen, sizeof note - nlen, "Status: %s\nAdapter: %s %s (%u.%u.%u.%u)",
+                   on ? "Online ON" : "Online OFF", lan_if_kind_name(), lan_if_name(),
+                   ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+  if (lan_off_host_net())
+    nlen += snprintf(note + nlen, sizeof note - nlen, "\nWarning: host is outside this adapter's subnet.");
+  if (lan_if_nobc() && !*peers)
+    nlen += snprintf(note + nlen, sizeof note - nlen, "\nTip: this network has no broadcast; add a friend's IP above.");
+
   if (role == 0 || (role == 2 && lan_auto_hosting())) {
-    info(C_TEXT, "You host. Your IP on the network: %u.%u.%u.%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+    nlen += snprintf(note + nlen, sizeof note - nlen, "\nRole: Hosting (%u.%u.%u.%u)",
+                     ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
 #ifdef _WIN32
     int fw = lan_firewall_state();
     if (fw == -2) lan_firewall_check();
-    if (fw == 1) info(C_OK, "Windows Firewall lets the game in on public networks (ZeroTier is Public)");
-    else if (fw < -1) info(C_MUTED, "Windows Firewall: checking...");
-    else {
-      info(C_DANGER, "%s", fw == 0 ? "Windows Firewall blocks the game on public networks, and ZeroTier is Public. Friends can't connect."
-                                   : "Windows Firewall: couldn't read the rules.");
-      if (button_row("Allow the game in the firewall", "Windows asks for administrator permission and replaces this game's rules with one that allows every network type."))
-        lan_firewall_fix();
+    const char* fws = fw == 1 ? "Allowed" : fw < -1 ? "Checking..." : fw == 0 ? "Blocked" : "Unknown";
+    if (fw == 1 || fw < -1) {
+      rows::disable_next();
+      rows::action("Windows Firewall", fws, "Checks whether Windows Firewall permits incoming connections on Public/ZeroTier networks.");
+    } else if (rows::action("Allow game in Windows Firewall", fws,
+                            "Prompts for administrator permission to allow OpenJamboree on all network profiles (including ZeroTier Public).")) {
+      lan_firewall_fix();
     }
 #else
-    info(C_MUTED, "With a firewall on (ufw, firewalld), allow the game or TCP port 47443 and UDP 3478, 10025, 10125 and 47450.");
+    nlen += snprintf(note + nlen, sizeof note - nlen, "\nFirewall: allow TCP 47443 and UDP 3478, 10025, 10125, 47450.");
 #endif
   } else {
-    if (role == 2) info(C_OK, "Automatic: you join whoever hosts on this network (or host, if nobody does)");
-    else if (*host) info(C_OK, "You join: %s", host);
-    else info(C_DANGER, "Pick a host from the list or type its IP");
     char rip[20] = ""; unsigned short rp = 0; int st = lan_reach_state(rip, &rp);
-    if (st == 1) info(C_OK, "The host's server answers (%s:%u)", rip, rp);
-    else if (st == 0 && strcmp(rip, "0.0.0.0")) info(C_DANGER, "The host (%s:%u) doesn't answer: is their game open, with online on and hosting? Does their firewall allow public networks?", rip, rp);
-    else if (st == 0) info(C_DANGER, "No host showed up on the network: is the host's game open, with online on?");
-    else if (st == -1) info(C_MUTED, "Testing the connection to the host...");
-    if (st != -1 && on && button_row("Test the connection to the host", "Asks the host's server for an answer.")) lan_reach_check();
+    const char* st_txt = st == 1 ? "Host answers" : st == -1 ? "Testing..." : strcmp(rip, "0.0.0.0") ? "No answer" : "No host found";
+    if (st == 1) nlen += snprintf(note + nlen, sizeof note - nlen, "\nHost reachable: %s:%u", rip, rp);
+    else if (st == 0 && strcmp(rip, "0.0.0.0")) nlen += snprintf(note + nlen, sizeof note - nlen, "\nHost %s:%u did not answer.", rip, rp);
+    if (!on || st == -1) rows::disable_next();
+    if (rows::action("Test connection to host", st_txt, "Probes the host's server port to verify connectivity."))
+      lan_reach_check();
   }
+  rows::page_note(note);
+  rows::end();
 }
 
-static void tab_about(void) {
-  info(C_TEXT, "OpenJamboree: Super Mario Party Jamboree recompiled for PC from your own copy of the game.");
-  info(C_MUTED, "Made with SwitchRecomp by MZ Labs (AGPL v3). Original port: drewkellar/OpenJamboree. Menu: Dear ImGui.");
-  info(C_MUTED, "No game files, keys or firmware come with it: everything comes from your dump.");
+static void tab_overlay(void) {
+  rows::begin("##overlay");
+  rows::section("Performance overlay");
+  bool on = iv("overlay_metrics", 0) != 0;
+  if (rows::toggle("Metrics overlay", &on, false,
+                   "Displays a translucent performance card in a corner of the screen (FPS, 1% lows, speed, and frametime graph)."))
+    seti("overlay_metrics", on ? 1 : 0);
+  rows::indent(1);
+  if (!on) rows::disable_next();
+  rows::ini_toggle("FPS & frame time", "overlay_fps", 1, "Average frames per second and frame time over the last 60 frames.");
+  if (!on) rows::disable_next();
+  rows::ini_toggle("1% lows", "overlay_low", 1, "Frame rate of the slowest 1% of the last 300 frames — highlights stutter.");
+  if (!on) rows::disable_next();
+  rows::ini_toggle("Game speed", "overlay_speed", 0, "Current emulation speed relative to the 60 FPS console target.");
+  if (!on) rows::disable_next();
+  rows::ini_toggle("Frametime graph", "overlay_graph", 1, "Live 300-frame timeline (0-50 ms) with 16.7 ms and 33.3 ms reference lines.");
+  rows::indent(-1);
+  {
+    static const char* const pos_names[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
+    int pos = std::clamp(iv("overlay_pos", 0), 0, 3);
+    if (!on) rows::disable_next();
+    if (rows::choice("Overlay position", &pos, pos_names, 4, 0, "Screen corner where the performance overlay card sits."))
+      seti("overlay_pos", pos);
+  }
+
+  rows::section("Classic counter");
+  rows::ini_toggle("Simple OpenGL FPS counter", "show_fps", 0,
+                   "Minimal bitmap FPS counter in the top-left corner (not included in F3/F7 captures or F6 recordings).");
+
+  rows::section("Reset");
+  if (rows::action("Reset Overlay settings", "", "Restores Overlay options to their defaults.")) {
+    seti("overlay_metrics", 0); seti("overlay_fps", 1); seti("overlay_low", 1);
+    seti("overlay_speed", 0); seti("overlay_graph", 1); seti("overlay_pos", 0); seti("show_fps", 0);
+    notify("Overlay settings reset.");
+  }
+  rows::end();
 }
 
-static const char* const TABS[] = {"Game", "Graphics", "Audio", "Controls", "Network", "About"};
-static void (*const TAB_FN[])(void) = {tab_game, tab_graphics, tab_audio, tab_controls, tab_network, tab_about};
-enum { NTABS = 6, T_CONTROLS = 3 };
+static void tab_system(void) {
+  rows::begin("##system");
+  rows::section("Appearance & game");
+  {
+    const char* tnames[8];
+    for (int i = 0; i < kThemeCount && i < 8; i++) tnames[i] = kThemes[i].name;
+    int t = g_theme_idx;
+    if (rows::choice("Menu theme", &t, tnames, kThemeCount, 0,
+                     "Changes the color palette of the Quick Settings menu, toasts, and performance overlay immediately.")) {
+      g_theme_idx = t; seti("menu_theme", t);
+    }
+  }
+  if (rows::ini_toggle("Skip opening movie", "skip_intro", 1,
+                       "Plays a 1-second cut instead of the 3-minute opening movie. Applies on next launch."))
+    notify(RESTART_NOTE);
+  {
+    static const char* const ln[] = {"English (US)", "English (UK)", "Portuguese (Brazil)", "Spanish (Latin America)", "Spanish (Spain)", "French", "German", "Italian", "Japanese"};
+    static const char* const lv[] = {"1", "12", "17", "14", "5", "2", "3", "4", "0"};
+    if (rows::ini_combo("Game language", "language", ln, lv, 9, "1",
+                        "Selects the game's text and voice language. Applies on next launch."))
+      notify(RESTART_NOTE);
+  }
+  {
+    static const char* const mn[] = {"Automatic (3.2 GB)", "4 GB (console)", "6 GB (extended)", "8 GB (extended)"};
+    static const char* const mv[] = {"0", "4", "6", "8"};
+    if (rows::ini_combo("Guest memory limit", "memory_gb", mn, mv, 4, "0",
+                        "Amount of RAM exposed to the recompiled game. Applies on next launch."))
+      notify(RESTART_NOTE);
+  }
 
-/* ---------------------------------------------------------------- frame */
-/* SWR_MENU_TEST=<tab>[:row] (game, graphics, audio, controls, network, about): tests open the menu on that tab, focus
-   that row and, 60 frames later, save what the window shows to captures/menu_<tab>.ppm (works with SWR_BACKGROUND=1,
-   where nothing is on screen) */
+  rows::section("Folders");
+  if (rows::action("Open game folder", "", "Opens the folder containing the executable, .ini, and logs."))
+    backend_open_folder(g_exedir);
+  if (rows::action("Open saves folder", "", "Opens the user save data folder for backups or transfers.")) {
+    char sp[1024]; snprintf(sp, sizeof sp, "%s/%s_data/save", g_exedir, g_exename);
+    plat_mkdir(sp);
+    backend_open_folder(sp);
+  }
+
+  rows::section("Diagnostics");
+  {
+    static const char* const lg[] = {"Normal", "Verbose (slower)"};
+    static const char* const lv[] = {"1", "2"};
+    rows::ini_combo("Log detail", "log", lg, lv, 2, "1", "Verbose logs extra diagnostics to the .log file at a small performance cost.");
+  }
+#ifdef _WIN32
+  rows::ini_toggle("Write crash dumps", "crash_dump", 0,
+                   "Writes a small crash_*.dmp file next to the log if the game crashes (contains call stacks only, no game memory).");
+#endif
+
+  rows::section("Session & reset");
+  if (rows::action("Resume game", "", "Closes the Quick Settings menu and returns to the game."))
+    set_open(0);
+
+  static double arm_reset = -10.0;
+  bool reset_armed = (g_clock_s - arm_reset) < 4.0;
+  if (rows::action("Reset all settings", reset_armed ? "Press again to confirm" : "",
+                   "Resets Video, Audio, Controls, Shortcuts, Overlay, and System settings to defaults. Select twice to confirm.",
+                   reset_armed)) {
+    if (reset_armed) {
+      seti("docked", 1); ini_set_apply("aspect_ratio", "16:9"); seti("wide_hud", 1);
+      ini_set_apply("resolution", "1"); seti("dynamic_resolution", 0); setf("dynamic_resolution_min", 0.6f);
+      ini_set_apply("anisotropic_filtering", "0"); seti("shadows", 1); seti("texture_cache", 1);
+      seti("shader_thread", 1); ini_set_apply("fps_limit", "60"); seti("forced_vsync", 0);
+      seti("always_on_top", 0); ini_set_apply("lsfg", "1"); ini_set_apply("lsfg_target", "60");
+      seti("volume", 100); seti("mute", 0); seti("audio_slowdown", 1);
+      seti("pad_buttons", 0); seti("multi_controller", 1); hid_set_single(0); seti("single_joycon", 0);
+      keybind_reset(); padbind_reset(); hotkey_reset(); g_capture = -1;
+      seti("overlay_metrics", 0); seti("overlay_fps", 1); seti("overlay_low", 1);
+      seti("overlay_speed", 0); seti("overlay_graph", 1); seti("overlay_pos", 0); seti("show_fps", 0);
+      g_theme_idx = 0; seti("menu_theme", 0); seti("skip_intro", 1); seti("memory_gb", 0); seti("log", 1);
+      arm_reset = -10.0;
+      notify("All settings restored to defaults.");
+    } else {
+      arm_reset = g_clock_s;
+    }
+  }
+
+  static double arm_quit = -10.0;
+  bool quit_armed = (g_clock_s - arm_quit) < 4.0;
+  if (rows::action("Quit game", quit_armed ? "Press again to quit" : "",
+                   "Closes OpenJamboree. Any progress since the last save will be lost. Select twice to confirm.",
+                   quit_armed, th().bad)) {
+    if (quit_armed) backend_request_quit();
+    else arm_quit = g_clock_s;
+  }
+
+  rows::page_note("OpenJamboree-Continued (Super Mario Party Jamboree PC Port)\n"
+                  "Built on SwitchRecomp by MZ Labs (AGPL v3). Menu inspired by SuperstarsRecomp & SavageWindRecomp (MIT).");
+  rows::end();
+}
+
+static const char* const TABS[] = {"Video", "Audio", "Controls", "Online", "Overlay", "System"};
+static void (*const TAB_FN[])(void) = {tab_video, tab_audio, tab_controls, tab_online, tab_overlay, tab_system};
+enum { NTABS = 6, T_CONTROLS = 2 };
+
+/* ---------------------------------------------------------------- header widgets (theme pill & close X) */
+static bool draw_theme_pill(float x, float y, float h) {
+  float k = g_k, fs = g_fs_body * 0.84f, dot_r = 5.5f * k, px = 14.0f * k, gap = 8.0f * k;
+  ImVec2 ts = g_font->CalcTextSizeA(fs, FLT_MAX, 0, th().name);
+  float w = px * 2.0f + dot_r * 2.0f + gap + ts.x;
+  ImGui::SetCursorScreenPos(ImVec2(x - w, y));
+  bool clicked = ImGui::InvisibleButton("##theme_pill", ImVec2(w, h));
+  float t = eased(ImGui::GetItemID(), ImGui::IsItemHovered() ? 1.0f : 0.0f, 22.0f);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  ImVec2 p(x - w, y), q(x, y + h);
+  float r = h * 0.5f;
+  dl->AddRectFilled(p, q, fade(mix(IM_COL32(255, 255, 255, 14), IM_COL32(255, 255, 255, 30), t)), r);
+  dl->AddRect(p, q, fade(mix(IM_COL32(255, 255, 255, 34), th().accent, t)), r, 0, std::max(1.0f, 1.2f * k));
+  dl->AddCircleFilled(ImVec2(p.x + px + dot_r, p.y + h * 0.5f), dot_r, fade(th().accent));
+  dl->AddText(g_font, fs, ImVec2(p.x + px + dot_r * 2.0f + gap, p.y + (h - ts.y) * 0.5f),
+              fade(mix(th().text_dim, th().text, t)), th().name);
+  if (clicked) {
+    g_theme_idx = (g_theme_idx + 1) % kThemeCount;
+    seti("menu_theme", g_theme_idx);
+    return true;
+  }
+  return false;
+}
+
+static bool draw_close_x(float x, float y, float sz) {
+  ImGui::SetCursorScreenPos(ImVec2(x - sz, y));
+  bool clicked = ImGui::InvisibleButton("##close_x", ImVec2(sz, sz));
+  float t = eased(ImGui::GetItemID(), ImGui::IsItemHovered() ? 1.0f : 0.0f, 22.0f);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  ImVec2 p(x - sz, y), q(x, y + sz);
+  ImU32 col = fade(mix(th().text_dim, th().accent, t));
+  float m = sz * 0.30f, w = (2.2f + 0.6f * t) * g_k;
+  dl->AddRectFilled(p, q, fade(IM_COL32(255, 255, 255, 22), t), 8.0f * g_k);
+  dl->AddLine(ImVec2(p.x + m, p.y + m), ImVec2(q.x - m, q.y - m), col, w);
+  dl->AddLine(ImVec2(q.x - m, p.y + m), ImVec2(p.x + m, q.y - m), col, w);
+  return clicked;
+}
+
+/* ---------------------------------------------------------------- automated visual test capture */
 static char g_test_tab[32]; static int g_test_frames = -1;
 static void test_shot(int w, int h) {
   if (g_test_frames < 0 || ++g_test_frames != 60) return;
@@ -784,171 +1550,229 @@ static void test_shot(int w, int h) {
   free(px);
 }
 
-/* kind -1: label is a controller button (PAD_NAMES index as text) drawn for the controller in use */
-static void hint(int kind, const char* label, int dir, const char* text) {
-  float h = ImGui::GetFrameHeight() * 0.85f;
-  if (kind < 0) pad_glyph(atoi(label), pad_kind(), h); else glyph(kind, label, dir, h);
-  ImGui::SameLine(0, 6 * g_scale);
-  if (!*text) return;   /* a key paired with the next one (Q E, LB RB) */
-  ImGui::AlignTextToFramePadding(); ImGui::TextColored(col4(C_MUTED), "%s", text); ImGui::SameLine(0, 22 * g_scale);
-}
-
-static void tab_strip(float w) {
-  float s = g_scale, h = ImGui::GetFrameHeight() * 1.1f, gh = ImGui::GetFrameHeight() * 0.85f;
-  ImDrawList* d = ImGui::GetWindowDrawList();
-  ImGui::PushFont(g_bold, 0.0f);
-  float total = 0; for (int i = 0; i < NTABS; i++) total += ImGui::CalcTextSize(TABS[i]).x + 36 * s + 6 * s;
-  float side = g_pad_hints ? gh * 1.5f : gh;   /* LB/RB or Q/E on each end */
-  float x = ImGui::GetCursorScreenPos().x + (w - total - 2 * (side + 14 * s)) * 0.5f, y = ImGui::GetCursorScreenPos().y;
-  ImGui::SetCursorScreenPos(ImVec2(x, y + (h - gh) * 0.5f));
-  if (g_pad_hints) pad_glyph(4, pad_kind(), gh); else glyph(5, "Q", -1, gh);
-  x += side + 14 * s;
-  for (int i = 0; i < NTABS; i++) {
-    ImVec2 ts = ImGui::CalcTextSize(TABS[i]); float tw = ts.x + 36 * s;
-    ImGui::SetCursorScreenPos(ImVec2(x, y));
-    ImGui::PushID(100 + i);
-    if (ImGui::InvisibleButton("##tab", ImVec2(tw, h))) { if (g_tab != i) { g_tab = i; g_sel = 0; g_moved = true; } }
-    bool hov = ImGui::IsItemHovered();
-    ImGui::PopID();
-    if (i == g_tab) d->AddRectFilled(ImVec2(x, y), ImVec2(x + tw, y + h), C_ACCENT, h * 0.5f);
-    else if (hov) d->AddRectFilled(ImVec2(x, y), ImVec2(x + tw, y + h), C_HOVER, h * 0.5f);
-    d->AddText(ImVec2(x + 18 * s, y + (h - ts.y) * 0.5f), i == g_tab ? C_ON_ACCENT : hov ? C_TEXT : C_LABEL, TABS[i]);
-    x += tw + 6 * s;
-  }
-  ImGui::PopFont();
-  ImGui::SetCursorScreenPos(ImVec2(x + 8 * s, y + (h - gh) * 0.5f));
-  if (g_pad_hints) pad_glyph(5, pad_kind(), gh); else glyph(5, "E", -1, gh);
-  ImGui::SetCursorScreenPos(ImVec2(ImGui::GetWindowPos().x + ImGui::GetStyle().WindowPadding.x, y + h));
-  ImGui::Dummy(ImVec2(0, 8 * s));
-}
-
+/* ---------------------------------------------------------------- frame */
 extern "C" void menu_draw_gl(void) {
   if (g_test_frames < 0 && !g_test_tab[0]) {
-    const char* e = getenv("SWR_MENU_TEST"); snprintf(g_test_tab, sizeof g_test_tab, "%s", e && *e ? e : "-");
+    const char* e = getenv("SWR_MENU_TEST");
+    snprintf(g_test_tab, sizeof g_test_tab, "%s", e && *e ? e : "-");
     if (e && *e) {
       g_test_frames = 0; set_open(1);
       const char* k = getenv("SWR_MENU_PAD"); if (k && *k) { g_test_pad = atoi(k); g_pad_hints = true; }
+      const char* tm = getenv("SWR_MENU_THEME"); if (tm && *tm) g_theme_idx = std::clamp(atoi(tm), 0, kThemeCount - 1);
       char* c = strchr(g_test_tab, ':'); if (c) { g_sel = atoi(c + 1); *c = 0; }
-      for (int i = 0; i < NTABS; i++) { char t[16]; snprintf(t, sizeof t, "%s", TABS[i]); for (char* q = t; *q; q++) *q = (char)(*q | 0x20);
-                                        if (!strcmp(t, g_test_tab)) g_tab = i; }
+      /* match current tabs and legacy tab names */
+      if (!strcmp(g_test_tab, "graphics")) g_tab = 0;
+      else if (!strcmp(g_test_tab, "network")) g_tab = 3;
+      else if (!strcmp(g_test_tab, "game") || !strcmp(g_test_tab, "about")) g_tab = 5;
+      else for (int i = 0; i < NTABS; i++) {
+        char t[16]; snprintf(t, sizeof t, "%s", TABS[i]);
+        for (char* q = t; *q; q++) *q = (char)(*q | 0x20);
+        if (!strcmp(t, g_test_tab)) g_tab = i;
+      }
     }
   }
-  if (!g_open && !g_ready) return;
-  int w, h; backend_window_size(&w, &h);
-  if (!g_ready) setup(h);
-  drain();
-  if (!g_open) {   /* closed: nothing stays half-done for the next time it opens */
-    g_capture = -1; g_quit_ask = false; g_pad_now = 0;
-    if (GImGui->ActiveId) ImGui::ClearActiveID();
-    if (GImGui->OpenPopupStack.Size) ImGui::ClosePopupToLevel(0, false);
+
+  static std::chrono::steady_clock::time_point last;
+  static bool have_last;
+  auto now = std::chrono::steady_clock::now();
+  float raw_dt = have_last ? std::chrono::duration<float>(now - last).count() : (1.0f / 60.0f);
+  last = now; have_last = true;
+  if (raw_dt > 0.0f) { g_clock_s += raw_dt; record_frame_ms(raw_dt * 1000.0f); }
+
+  static float g_reveal = 0.0f;
+  bool want_metrics = iv("overlay_metrics", 0) != 0;
+  bool want_notices = notices_active();
+  bool open_now = g_open != 0;
+  if (!open_now && g_reveal <= 0.002f && !want_metrics && !want_notices) {
+    if (g_ready) {
+      drain();
+      g_capture = -1; g_pad_now = 0;
+      if (GImGui->ActiveId) ImGui::ClearActiveID();
+    }
     return;
   }
+
+  int w, h; backend_window_size(&w, &h);
+  if (w < 1 || h < 1) return;
+  if (!g_ready) setup(h);
+  if (g_test_frames < 0) g_theme_idx = std::clamp(iv("menu_theme", g_theme_idx), 0, kThemeCount - 1);
+  apply_style((float)h);
+
   ImGuiIO& io = ImGui::GetIO();
   io.DisplaySize = ImVec2((float)w, (float)h);
-  static std::chrono::steady_clock::time_point last; static bool have_last; auto now = std::chrono::steady_clock::now();
-  io.DeltaTime = have_last ? std::chrono::duration<float>(now - last).count() : 1.0f / 60; if (io.DeltaTime <= 0) io.DeltaTime = 1.0f / 60;
-  if (io.DeltaTime > 0.25f) io.DeltaTime = 0.25f;
-  last = now; have_last = true;
-  pad_repeat(io.DeltaTime);
-  { static int was = -1; if (g_capture != was) { was = g_capture; g_capture_left = 6; }
-    else if (g_capture >= 0 && (g_capture_left -= io.DeltaTime) <= 0) g_capture = -1; }
-  bool end_typing = false;
-  if (io.WantTextInput) { end_typing = g_nav.back || g_nav.accept; g_nav = Nav(); }   /* typing: B or A leaves the text box, nothing else moves */
+  io.DeltaTime = std::clamp(raw_dt, 1.0f / 240.0f, 0.25f);
 
-  /* B / back: cancel a key change, then the quit question, then close the menu */
-  if (g_nav.back) {
-    if (g_capture >= 0) g_capture = -1;
-    else if (!g_quit_ask) { set_open(0); g_nav = Nav(); }
+  drain();
+  if (!open_now) {
+    g_capture = -1; g_pad_now = 0;
+    if (GImGui->ActiveId) ImGui::ClearActiveID();
+    if (GImGui->OpenPopupStack.Size) ImGui::ClosePopupToLevel(0, false);
   }
-  if (g_capture >= 0) { bool b = g_nav.back; g_nav = Nav(); g_nav.back = b; }   /* waiting for a key: the pad only cancels */
-  Nav quit_nav = g_nav;
-  if (g_quit_ask) g_nav = Nav();
-  if (g_nav.prev_tab || g_nav.next_tab) { g_tab = (g_tab + (g_nav.next_tab ? 1 : NTABS - 1)) % NTABS; g_sel = 0; g_moved = true; g_capture = -1; }
-  else g_moved = g_test_frames >= 0 && g_test_frames < 3;   /* a test's row starts in view */
-  if (g_nrows > 0 && (g_nav.up || g_nav.down)) { g_sel = (g_sel + (g_nav.down ? 1 : g_nrows - 1)) % g_nrows; g_moved = true; }
+
+  static bool was_open = false;
+  bool appearing = open_now && !was_open;
+  was_open = open_now;
+  g_reveal = approach(g_reveal, open_now ? 1.0f : 0.0f, open_now ? 18.0f : 22.0f);
+  if (g_test_frames >= 0 && open_now) g_reveal = 1.0f;
+
+  bool end_typing = false;
+  if (open_now) {
+    pad_repeat(io.DeltaTime);
+    static int was_cap = -1;
+    if (g_capture != was_cap) { was_cap = g_capture; g_capture_left = 6.0f; }
+    else if (g_capture >= 0 && (g_capture_left -= io.DeltaTime) <= 0.0f) g_capture = -1;
+
+    if (io.WantTextInput) { end_typing = g_nav.back || g_nav.accept; g_nav = Nav(); }
+    if (g_nav.back) {
+      if (g_capture >= 0) g_capture = -1;
+      else { set_open(0); g_nav = Nav(); }
+    }
+    if (g_capture >= 0) { bool b = g_nav.back; g_nav = Nav(); g_nav.back = b; }
+    if (g_nav.prev_tab || g_nav.next_tab) {
+      g_tab = (g_tab + (g_nav.next_tab ? 1 : NTABS - 1)) % NTABS;
+      g_sel = 0; g_moved = true; g_capture = -1;
+    } else {
+      g_moved = (g_test_frames >= 0 && g_test_frames < 3);
+    }
+    if (g_nrows > 0 && (g_nav.up || g_nav.down)) {
+      g_sel = (g_sel + (g_nav.down ? 1 : g_nrows - 1)) % g_nrows;
+      g_moved = true;
+    }
+  }
 
   ImGui_ImplOpenGL3_NewFrame();
   ImGui::NewFrame();
   if (end_typing) ImGui::ClearActiveID();
-  ImGui::PushFont(g_font, 0.0f);
-  float s = g_scale;
-  ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(4, 5, 12, 165));   /* dim the game */
-  float pw = fminf(io.DisplaySize.x * 0.94f, fmaxf(io.DisplaySize.x * 0.68f, 1000 * s)),
-        ph = fminf(io.DisplaySize.y * 0.94f, fmaxf(io.DisplaySize.y * 0.80f, 660 * s));
-  g_rowh = ImGui::GetFontSize() * 2.15f; g_valw = pw * 0.40f;
-  ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-  ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
-  ImGui::Begin("OpenJamboree", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                                     ImGuiWindowFlags_NoScrollWithMouse);
-  float cw = ImGui::GetContentRegionAvail().x;
-  /* header: title, and what the menu is */
-  ImGui::PushFont(g_title, g_title->LegacySize); ImGui::TextUnformatted("OpenJamboree"); ImGui::PopFont();
-  ImGui::SameLine(); ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g_title->LegacySize * 0.28f);
-  ImGui::TextColored(col4(C_MUTED), "  Paused");
-  ImGui::Dummy(ImVec2(0, 6 * s));
-  tab_strip(cw);
-  { ImVec2 p = ImGui::GetCursorScreenPos(); ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x - 30 * s, p.y), ImVec2(p.x + cw + 30 * s, p.y), C_LINE); }
-  ImGui::Dummy(ImVec2(0, 10 * s));
 
-  /* body: the tab's rows, scrolling above the footer */
-  float footer = ImGui::GetFontSize() * 2.6f + ImGui::GetFrameHeight() + 22 * s;
-  g_row = 0; g_help = NULL;
-  char id[16]; snprintf(id, sizeof id, "body%d", g_tab);
-  ImGui::BeginChild(id, ImVec2(0, -footer));
-  TAB_FN[g_tab]();
-  ImGui::EndChild();
-  g_nrows = g_row;
-  if (g_sel >= g_nrows) g_sel = g_nrows > 0 ? g_nrows - 1 : 0;
-  if (g_tab != T_CONTROLS) g_capture = -1;   /* typing in another tab must not change a key */
+  if (want_metrics) draw_metrics();
 
-  /* footer: the focused row's description, then the buttons that drive the menu */
-  { ImVec2 p = ImGui::GetCursorScreenPos(); ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x - 30 * s, p.y), ImVec2(p.x + cw + 30 * s, p.y), C_LINE); }
-  ImGui::Dummy(ImVec2(0, 10 * s));
-  float fy = ImGui::GetCursorPosY();
-  ImGui::PushTextWrapPos(cw);
-  ImGui::TextColored(col4(C_LABEL), "%s", g_help ? g_help : "");
-  ImGui::PopTextWrapPos();
-  ImGui::SetCursorPosY(fy + ImGui::GetFontSize() * 2.6f);
-  if (g_pad_hints) {
-    hint(-1, "4", -1, ""); hint(-1, "5", -1, "Tab"); hint(3, NULL, -1, "Move"); hint(3, NULL, 3, "Change"); hint(-1, "0", -1, "Select"); hint(-1, "1", -1, "Close");
-  } else {
-    hint(5, "Q", -1, ""); hint(5, "E", -1, "Tab"); hint(5, "Arrows", -1, "Move and change"); hint(5, "Enter", -1, "Select"); hint(5, "Esc", -1, "Close");
-  }
-  ImGui::NewLine();
+  if (g_reveal > 0.002f) {
+    const float k = g_k;
+    const float vis = smoothstep(g_reveal);
+    ImGui::PushFont(g_font, g_fs_body);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, vis);
 
-  /* quit question */
-  if (g_quit_ask && !ImGui::IsPopupOpen("##quit")) ImGui::OpenPopup("##quit");
-  ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-  if (ImGui::BeginPopupModal("##quit", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove)) {
-    static int pick;   /* 0 = Cancel, 1 = Quit */
-    if (ImGui::IsWindowAppearing()) pick = 0;
-    if (quit_nav.left || quit_nav.right || quit_nav.up || quit_nav.down) pick ^= 1;
-    ImGui::PushFont(g_title, g_title->LegacySize); ImGui::TextUnformatted("Quit the game?"); ImGui::PopFont();
-    ImGui::TextColored(col4(C_LABEL), "Anything the game hasn't saved is lost.");
-    ImGui::Dummy(ImVec2(0, 12 * s));
-    ImVec2 bs(200 * s, ImGui::GetFrameHeight() * 1.25f);
-    bool cancel = quit_nav.back, quit = false;
-    for (int i = 0; i < 2; i++) {
-      if (i) ImGui::SameLine(0, 12 * s);
-      bool sel = pick == i;
-      ImGui::PushStyleColor(ImGuiCol_Button, sel ? col4(i ? C_DANGER : C_ACCENT) : col4(C_TRACK));
-      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, col4(i ? C_DANGER : C_ACCENT));
-      ImGui::PushStyleColor(ImGuiCol_Text, sel ? col4(C_ON_ACCENT) : col4(C_TEXT));
-      ImGui::PushFont(g_bold, 0.0f);
-      if (ImGui::Button(i ? "Quit" : "Cancel", bs)) { if (i) quit = true; else cancel = true; }
-      if (ImGui::IsItemHovered() && (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) pick = i;
-      ImGui::PopFont(); ImGui::PopStyleColor(3);
+    /* Subtle dark scrim behind the menu */
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(4, 7, 18, (int)(155 * vis)));
+
+    /* Window rises smoothly into place (SuperstarsRecomp style) */
+    float pw = std::min(io.DisplaySize.x * 0.90f, 1440.0f * k);
+    float ph = std::min(io.DisplaySize.y - 52.0f * k, 860.0f * k);
+    float rise = (1.0f - vis) * 20.0f * k;
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f + rise), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
+    ImGuiWindowFlags wf = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                          ImGuiWindowFlags_NoScrollWithMouse;
+    if (ImGui::Begin("##oj_quick_settings", NULL, wf)) {
+      ImDrawList* wdl = ImGui::GetWindowDrawList();
+      ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+      if (th().rim_glow) {
+        float rad = ImGui::GetStyle().WindowRounding;
+        wdl->AddRect(wp, ImVec2(wp.x + ws.x, wp.y + ws.y),
+                     fade(mix(IM_COL32(140, 185, 255, 85), th().accent, 0.35f)), rad, 0, std::max(1.2f, 1.5f * k));
+        wdl->AddLine(ImVec2(wp.x + rad, wp.y + 1.0f * k), ImVec2(wp.x + ws.x - rad, wp.y + 1.0f * k),
+                     fade(th().accent, 0.48f), std::max(1.0f, 1.4f * k));
+      }
+
+      /* Header: Quick Settings title + top-right Theme pill & Close X */
+      float hdr_y = ImGui::GetCursorScreenPos().y;
+      ImGui::PushFont(g_title, g_fs_title);
+      ImGui::TextColored(col4(th().text), "Quick Settings");
+      ImGui::PopFont();
+      float right_edge = wp.x + ws.x - ImGui::GetStyle().WindowPadding.x;
+      float close_sz = 40.0f * k;
+      float pill_h = 36.0f * k;
+      if (draw_close_x(right_edge, hdr_y + 2.0f * k, close_sz)) set_open(0);
+      draw_theme_pill(right_edge - close_sz - 12.0f * k, hdr_y + (close_sz - pill_h) * 0.5f + 2.0f * k, pill_h);
+
+      ImGui::SetCursorScreenPos(ImVec2(wp.x + ImGui::GetStyle().WindowPadding.x, hdr_y + g_fs_title + 10.0f * k));
+
+      /* Tab bar with gliding accent underline */
+      static float line_x0 = -1.0f, line_x1 = -1.0f;
+      static int shown_tab = -1;
+      static float page_a = 1.0f, page_dir = 0.0f;
+      float tab_h = g_fs_body * 1.75f;
+      ImVec2 tab_start = ImGui::GetCursorScreenPos();
+      float tx = tab_start.x, ty = tab_start.y;
+      float cur_x0 = tx, cur_x1 = tx + 60.0f;
+      for (int i = 0; i < NTABS; i++) {
+        ImVec2 ts = g_bold->CalcTextSizeA(g_fs_body, FLT_MAX, 0, TABS[i]);
+        float tw = ts.x + 34.0f * k;
+        ImGui::SetCursorScreenPos(ImVec2(tx, ty));
+        ImGui::PushID(500 + i);
+        if (ImGui::InvisibleButton("##tab", ImVec2(tw, tab_h))) {
+          if (g_tab != i) { g_tab = i; g_sel = 0; g_moved = true; g_capture = -1; }
+        }
+        bool hov = ImGui::IsItemHovered();
+        ImGui::PopID();
+        if (i == g_tab) {
+          wdl->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + tw, ty + tab_h), fade(IM_COL32(255, 255, 255, 14)), 8.0f * k);
+          cur_x0 = tx + 6.0f * k; cur_x1 = tx + tw - 6.0f * k;
+        } else if (hov) {
+          wdl->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + tw, ty + tab_h), fade(IM_COL32(255, 255, 255, 10)), 8.0f * k);
+        }
+        ImU32 tcol = (i == g_tab) ? th().text : hov ? th().text : th().text_dim;
+        wdl->AddText(i == g_tab ? g_bold : g_font, g_fs_body, ImVec2(tx + 17.0f * k, ty + (tab_h - ts.y) * 0.5f), fade(tcol), TABS[i]);
+        tx += tw + 6.0f * k;
+      }
+      float cw = ws.x - ImGui::GetStyle().WindowPadding.x * 2.0f;
+      wdl->AddLine(ImVec2(tab_start.x, ty + tab_h), ImVec2(tab_start.x + cw, ty + tab_h), fade(IM_COL32(255, 255, 255, 22)), std::max(1.0f, k));
+      if (line_x0 < 0.0f || appearing || g_test_frames >= 0) { line_x0 = cur_x0; line_x1 = cur_x1; }
+      line_x0 = approach(line_x0, cur_x0, 18.0f);
+      line_x1 = approach(line_x1, cur_x1, 18.0f);
+      float ul_h = 3.5f * k;
+      wdl->AddRectFilled(ImVec2(line_x0, ty + tab_h - ul_h), ImVec2(line_x1, ty + tab_h), fade(th().accent), ul_h);
+
+      /* Sliding + fading page body */
+      if (shown_tab != g_tab) {
+        page_dir = shown_tab < 0 ? 0.0f : (g_tab > shown_tab ? 1.0f : -1.0f);
+        page_a = (shown_tab < 0 || g_test_frames >= 0) ? 1.0f : 0.0f;
+        shown_tab = g_tab;
+      }
+      page_a = approach(page_a, 1.0f, 14.0f);
+
+      float footer_h = 54.0f * k;
+      ImGui::SetCursorScreenPos(ImVec2(tab_start.x + (1.0f - smoothstep(page_a)) * 32.0f * k * page_dir, ty + tab_h + 14.0f * k));
+      ImGui::PushStyleVar(ImGuiStyleVar_Alpha, vis * (0.15f + 0.85f * smoothstep(page_a)));
+      g_row = 0;
+      char pid[16]; snprintf(pid, sizeof pid, "##page%d", g_tab);
+      ImGui::BeginChild(pid, ImVec2(cw, -footer_h), ImGuiChildFlags_None);
+      TAB_FN[g_tab]();
+      ImGui::EndChild();
+      ImGui::PopStyleVar();
+      g_nrows = g_row;
+      if (g_sel >= g_nrows) g_sel = g_nrows > 0 ? g_nrows - 1 : 0;
+      if (g_tab != T_CONTROLS) g_capture = -1;
+
+      /* Footer bar with centered pill badges */
+      float fy = wp.y + ws.y - footer_h * 0.5f - 2.0f * k;
+      wdl->AddLine(ImVec2(wp.x + 28.0f * k, wp.y + ws.y - footer_h),
+                   ImVec2(wp.x + ws.x - 28.0f * k, wp.y + ws.y - footer_h), fade(IM_COL32(255, 255, 255, 24)), std::max(1.0f, k));
+      const char* mkey = hotkey_name(hotkey_vk(0));
+      if (!mkey) mkey = "F1";
+      if (g_pad_hints) {
+        int pk = pad_kind();
+        FooterHint list[] = {
+          {pad_label(0, pk), "Select"}, {pad_label(1, pk), "Back"},
+          {pad_label(4, pk), ""}, {pad_label(5, pk), "Tab"},
+          {"View+Menu", "Close"},
+        };
+        draw_footer_hints(wdl, wp.x + ws.x * 0.5f, fy, 26.0f * k, list, 5);
+      } else {
+        FooterHint list[] = {
+          {"Enter", "Select"}, {"Arrows", "Move / Change"}, {"Q", ""}, {"E", "Tab"}, {mkey, "Close"},
+        };
+        draw_footer_hints(wdl, wp.x + ws.x * 0.5f, fy, 26.0f * k, list, 5);
+      }
     }
-    if (quit_nav.accept) { if (pick) quit = true; else cancel = true; }
-    if (quit) backend_request_quit();
-    if (cancel) { g_quit_ask = false; ImGui::CloseCurrentPopup(); }
-    ImGui::EndPopup();
+    ImGui::End();
+    ImGui::PopStyleVar();
+    ImGui::PopFont();
   }
-  ImGui::End();
-  ImGui::PopFont();
-  ImGui::Render();
 
-  /* draw on the window's own framebuffer, over the finished game frame */
+  if (want_notices) draw_notices();
+
+  ImGui::Render();
   typedef void (APIENTRY *BindFB)(unsigned, unsigned);
   static BindFB bind = (BindFB)backend_gl_proc("glBindFramebuffer");
   if (bind) bind(0x8D40 /* GL_FRAMEBUFFER */, 0);

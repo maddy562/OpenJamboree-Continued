@@ -14,6 +14,7 @@
 #include <X11/keysym.h>
 #include <GL/glx.h>
 #include <dlfcn.h>
+#include <unistd.h>
 #include <time.h>
 
 static Display* dpy; static Window win; static Atom wm_delete, a_state, a_fs; static Cursor g_blank;
@@ -24,7 +25,7 @@ static u64 keys_held;
 extern int g_opt_fps;
 static int g_pad_multi=1;   /* multi_controller=1: one controller per player (as on Windows); 0: the first pad is player 1 */
 static int g_bg; static GLXPbuffer g_pb; static volatile int g_fs_req=-1; static unsigned g_pad_xi; static int g_pad_conn;
-extern int menu_is_open(void); extern void menu_toggle(void); extern void menu_key(int,int); extern void menu_char(unsigned);
+extern int menu_is_open(void); extern int menu_is_capturing(void); extern void menu_toggle(void); extern void menu_key(int,int); extern void menu_char(unsigned);
 extern void menu_mouse_pos(int,int); extern void menu_mouse_button(int,int); extern void menu_wheel(float); extern void menu_pad(unsigned,int);
 extern void menu_draw_gl(void);
 
@@ -262,6 +263,11 @@ void backend_gl_swap(void){ menu_draw_gl(); glXSwapBuffers(dpy,g_pb? g_pb : win)
 /* the in-game menu (menu.cpp), from the GL thread: fullscreen goes through the window thread (video_poll) */
 void backend_request_fullscreen(int on){ g_fs_req= on!=0; }
 int backend_is_fullscreen(void){ return g_fullscreen; }
+int backend_can_topmost(void){ return 0; }
+void backend_open_folder(const char* path){
+  if(!path || !*path || g_bg) return;
+  pid_t pid=fork();
+  if(pid==0){ execlp("xdg-open","xdg-open",path,(char*)NULL); _exit(127); } }
 void backend_request_quit(void){ LOG("window: quit from the menu\n"); g_quit=1; }
 
 /* X11 keys -> the Windows key codes menu.cpp reads */
@@ -303,16 +309,20 @@ static int key_once(KeySym k, int down){
 static void key_down(XKeyEvent* e){
   KeySym k=XLookupKeysym(e,0);
   int once=key_once(k,1);
-  if(k==XK_Escape){ if(once){ menu_toggle(); keys_held=0; } return; }
+  int vk=x11_vk(k);
+  { int mk=hotkey_vk(HK_MENU);
+    if(mk && vk==mk && !menu_is_capturing()){ if(once){ menu_toggle(); keys_held=0; } return; } }
+  if(k==XK_Escape){ if(once && menu_is_open()){ menu_key(0x1B,1); keys_held=0; } return; }
   /* while the menu is open the game gets no keys: they go to the menu, typed text too */
-  if(menu_is_open()){ int vk=x11_vk(k); if(vk) menu_key(vk,1);
+  if(menu_is_open()){ if(vk) menu_key(vk,1);
     char s[16]; KeySym ks; int n=XLookupString(e,s,sizeof s,&ks,NULL);
     for(int i=0;i<n;i++){ unsigned char c=(unsigned char)s[i]; if(c>=32 && c!=127) menu_char(c); }   /* Latin-1 = the code point */
     return; }
   if(k==XK_Return && (e->state&Mod1Mask)){ if(once) set_fullscreen(!g_fullscreen); return; }
-  { int a=hotkey_action(x11_vk(k)); if(a>=0){   /* the shortcut keys (Esc menu > Controls > Shortcuts, [Shortcuts] in the .ini) */
+  { int a=hotkey_action(vk); if(a>=0){   /* the shortcut keys (F1 menu > Controls > Shortcuts, [Shortcuts] in the .ini) */
     if(!once) return;
     switch(a){
+      case HK_MENU: menu_toggle(); keys_held=0; break;
       case HK_FULLSCREEN: set_fullscreen(!g_fullscreen); break;
       case HK_SHOT: g_shot_req=1; break;
       case HK_RECORD: LOG("video recording is only available on Windows\n"); break;

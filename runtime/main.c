@@ -318,7 +318,11 @@ static void ini_apply(const char* k, const char* v){
     if(!strcmp(k,"docked")) g_opt_docked=atoi(v);
     else if(!strcmp(k,"language")) g_opt_lang=atoi(v);
     else if(!strcmp(k,"keyboard_text")){ extern char g_opt_swkbd[64]; snprintf(g_opt_swkbd,sizeof g_opt_swkbd,"%s",v); }
-    else if(!strcmp(k,"volume")){ extern volatile float g_volume; int p=atoi(v); g_volume=(p<0? 0 : p>100? 100 : p)/100.f; }
+    else if(!strcmp(k,"volume") || !strcmp(k,"mute")){
+      extern volatile float g_volume; static int vol=100, mute=0;
+      if(!strcmp(k,"volume")){ int p=atoi(v); vol= p<0? 0 : p>100? 100 : p; }
+      else mute=atoi(v)!=0;
+      g_volume= mute? 0.f : vol/100.f; }
     else if(!strcmp(k,"log")) g_verbose=atoi(v);
     else if(!strcmp(k,"diag")) g_opt_diag=atoi(v);
     else if(!strcmp(k,"audio_slowdown")) g_opt_audio_slowdown=atoi(v)!=0;
@@ -374,8 +378,9 @@ typedef struct { const char* title; const IniOpt* o; } IniSec;
 static const IniOpt INI_DISPLAY[]={
   {"docked","1","1 = TV mode (1920x1080 / 1600x900 games), 0 = handheld mode (1280x720)"},
   {"fullscreen","1","1 = start in fullscreen (F11 or Alt+Enter toggles it in game)"},
+  {"always_on_top","0","1 = keep the game window above other windows (Windows)"},
   {"language","1","Game language: 0 Japanese, 1 English (US), 2 French, 3 German, 4 Italian, 5 Spanish,\n;   6 Chinese, 7 Korean, 8 Dutch, 9 Portuguese, 10 Russian, 11 Taiwanese, 12 English (UK),\n;   13 French (Canada), 14 Spanish (Latin America), 15 Simplified Chinese, 16 Traditional Chinese, 17 Portuguese (Brazil)"},
-  {"volume","100","Game volume, 0 to 100 (the Esc menu has a slider)"},
+  {"volume","100","Game volume, 0 to 100 (the F1 menu has a slider)"},
   {"keyboard_text","Player","What the on-screen keyboard answers when a game asks you to type something (names...)"},
   {NULL,NULL,NULL}};
 
@@ -454,12 +459,23 @@ static const IniOpt INI_LAN[]={
   {NULL,NULL,NULL}};
 
 static const IniOpt INI_HOTKEYS[]={
+  {"hotkey_menu","F1","In-game Quick Settings menu"},
   {"hotkey_screenshot","F3","Screenshot"}, {"hotkey_fps_limit","F4","FPS limit on / off"}, {"hotkey_trace","F5","Diagnostic trace"},
   {"hotkey_record","F6","Record video"}, {"hotkey_capture","F7","Full resolution capture"}, {"hotkey_fast_forward","F8","Fast-forward"},
   {"hotkey_normal_speed","F10","Normal speed (1x)"}, {"hotkey_joycon","F9","Pro Controller / one Joy-Con"}, {"hotkey_fullscreen","F11","Fullscreen"},
   {NULL,NULL,NULL}};
 static const IniOpt INI_AUDIO[]={
+  {"mute","0","1 = silence game audio without changing the volume level"},
   {"audio_slowdown","1","1 = slow live audio smoothly when the PC cannot keep up; retain every queued sample"},
+  {NULL,NULL,NULL}};
+static const IniOpt INI_OVERLAY[]={
+  {"menu_theme","0","F1 menu theme: 0 Jamboree, 1 Obsidian, 2 Cobalt, 3 Emerald, 4 Amber, 5 Crimson"},
+  {"overlay_metrics","0","1 = show the performance metrics card in a corner of the screen"},
+  {"overlay_fps","1","1 = show FPS and frame time in the metrics card"},
+  {"overlay_low","1","1 = show 1% low FPS in the metrics card"},
+  {"overlay_speed","0","1 = show game speed percentage in the metrics card"},
+  {"overlay_graph","1","1 = show live frametime graph in the metrics card"},
+  {"overlay_pos","0","Metrics card corner: 0 Top left, 1 Top right, 2 Bottom left, 3 Bottom right"},
   {NULL,NULL,NULL}};
 static const IniOpt INI_REC[]={
   {"smooth_recording","1","1 = F6 recordings are always smooth: the game runs in slow motion while recording\n;   if the PC can't keep up, but the exported video plays at normal speed with no stutter"},
@@ -478,7 +494,7 @@ static const IniOpt INI_GAME[]={
   {"game_dump","","Folder with YOUR OWN dump of the game: the one with exefs and romfs inside (nothing is copied).\n;   Empty = the <name>_data folder next to this program. If neither has the game, you are asked for the folder"},
   {NULL,NULL,NULL}};
 
-static const IniSec INI_SECS[]={{"Game",INI_GAME},{"Display",INI_DISPLAY},{"Controls",INI_INPUT},{"Keyboard",INI_KEYS},{"Shortcuts",INI_HOTKEYS},{"Controller",INI_PADS},{"Graphics",INI_GRAPHICS},{"Performance",INI_PERF},{"Frame generation",INI_FG},{"LAN",INI_LAN},{"Audio",INI_AUDIO},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
+static const IniSec INI_SECS[]={{"Game",INI_GAME},{"Display",INI_DISPLAY},{"Controls",INI_INPUT},{"Keyboard",INI_KEYS},{"Shortcuts",INI_HOTKEYS},{"Controller",INI_PADS},{"Graphics",INI_GRAPHICS},{"Overlay",INI_OVERLAY},{"Performance",INI_PERF},{"Frame generation",INI_FG},{"LAN",INI_LAN},{"Audio",INI_AUDIO},{"Recording",INI_REC},{"Debug",INI_DBG},{NULL,NULL}};
 
 static char g_ini_path[1400]; static u64 g_ini_mtime;
 
@@ -493,7 +509,7 @@ void ini_write(void){
   fprintf(f,";  %s - SwitchRecomp settings\n",g_mod && g_mod->title? g_mod->title : g_exename);
   fprintf(f,";  Edit a value and save: most settings apply live while the game runs\n");
   fprintf(f,";  (docked, language, fullscreen and frame generation apply on restart).\n");
-  fprintf(f,";  Keys in game: Esc menu, F3 screenshot, F4 FPS limit, F5 trace,\n");
+  fprintf(f,";  Keys in game: F1 Quick Settings menu, F3 screenshot, F4 FPS limit, F5 trace,\n");
   fprintf(f,";  F6 record video, F7 full-res screenshot, F8 fast-forward (OpenGL).\n");
   fprintf(f,";  F9 Pro Controller / one Joy-Con, F11 fullscreen.\n");
   fprintf(f,"; =====================================================================\n");
